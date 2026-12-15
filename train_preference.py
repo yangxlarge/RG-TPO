@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import torch
+import torch.nn as nn
 from accelerate import Accelerator
 from accelerate.utils import set_seed
 from torch.utils.data import DataLoader
@@ -92,13 +93,36 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _get_backbone_and_lm_head(model):
-    """Unwrap DDP / DeepSpeed wrappers to access base transformer + lm_head."""
-    raw = model.module if hasattr(model, "module") else model
-    # Standard Llama / Mistral / Qwen / Gemma CausalLM structure
-    if hasattr(raw, "model") and hasattr(raw, "lm_head"):
-        return raw.model, raw.lm_head
-    raise AttributeError(f"Expected model to expose `.model` and `.lm_head`, got {type(raw)}")
+class PreferenceModelWrapper(nn.Module):
+    """Wraps CausalLM so DeepSpeedEngine/DDP `__call__` executes the full chunked forward."""
+
+    def __init__(self, causal_lm: nn.Module) -> None:
+        super().__init__()
+        self.causal_lm = causal_lm
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        need_purity_grad: bool = True,
+        chunk_size: int = 512,
+    ) -> SequenceStats:
+        outputs = self.causal_lm.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+            return_dict=True,
+        )
+        return compute_chunked_seq_stats(
+            outputs.last_hidden_state,
+            self.causal_lm.lm_head,
+            labels,
+            need_purity_grad=need_purity_grad,
+            shift_labels=True,
+            chunk_size=chunk_size,
+        )
 
 
 def forward_pair_stats(
@@ -111,27 +135,15 @@ def forward_pair_stats(
     chunk_size: int,
     use_checkpoint: bool,
 ) -> tuple[SequenceStats, SequenceStats]:
-    """Run 1x batched forward pass over [winners; losers] with a SINGLE lm_head autograd call."""
-    backbone, lm_head = _get_backbone_and_lm_head(model)
-    outputs = backbone(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        use_cache=False,
-        return_dict=True,
-    )
-    hidden = outputs.last_hidden_state  # (2B, L, H)
+    """Run 1x batched forward pass over [winners; losers] through wrapped engine."""
+    del use_checkpoint
     bsz = input_ids.shape[0] // 2
-
-    # Single unified call over all 2B sequences guarantees lm_head.weight receives
-    # exactly ONE gradient accumulation event per backward (DeepSpeed ZeRO-2/3 safe).
-    all_stats = compute_chunked_seq_stats(
-        hidden,
-        lm_head,
+    all_stats: SequenceStats = model(
+        input_ids,
+        attention_mask,
         labels,
         need_purity_grad=need_purity_grad,
-        shift_labels=True,
         chunk_size=chunk_size,
-        use_checkpoint=use_checkpoint,
     )
     stats_w = SequenceStats(
         pbar=all_stats.pbar[:bsz],
@@ -227,6 +239,14 @@ def save_checkpoint(
     accelerator.wait_for_everyone()
     unwrapped = accelerator.unwrap_model(model)
     state_dict = accelerator.get_state_dict(model)
+    if isinstance(unwrapped, PreferenceModelWrapper):
+        unwrapped = unwrapped.causal_lm
+        if state_dict is not None:
+            prefix = "causal_lm."
+            state_dict = {
+                (k[len(prefix):] if k.startswith(prefix) else k): v
+                for k, v in state_dict.items()
+            }
     if accelerator.is_main_process:
         save_dir.mkdir(parents=True, exist_ok=True)
         unwrapped.save_pretrained(
@@ -310,28 +330,30 @@ def main() -> None:
         f"global_batch={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes}"
     )
 
-    model = AutoModelForCausalLM.from_pretrained(
+    base_lm = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
         dtype=torch.bfloat16,
         attn_implementation=args.attn_implementation,
     )
-    model.config.use_cache = False
+    base_lm.config.use_cache = False
     if args.gradient_checkpointing:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        base_lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model = PreferenceModelWrapper(base_lm)
 
     # Load frozen reference model ONLY for Original DPO (zero extra VRAM for RG-TPO / SimPO / AlphaPO!)
     ref_model = None
     if args.loss_type == "dpo":
         accelerator.print("[RG-TPO Trainer] Loading frozen reference model for Original DPO...")
-        ref_model = AutoModelForCausalLM.from_pretrained(
+        ref_lm = AutoModelForCausalLM.from_pretrained(
             args.model_name_or_path,
             dtype=torch.bfloat16,
             attn_implementation=args.attn_implementation,
         )
-        ref_model.config.use_cache = False
-        ref_model.eval()
-        for p in ref_model.parameters():
+        ref_lm.config.use_cache = False
+        ref_lm.eval()
+        for p in ref_lm.parameters():
             p.requires_grad_(False)
+        ref_model = PreferenceModelWrapper(ref_lm)
 
     # Optimizer with standard no-weight-decay on biases & norms
     decay_params, nodecay_params = [], []
