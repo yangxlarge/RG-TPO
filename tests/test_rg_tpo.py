@@ -206,8 +206,8 @@ def test_6_tsallis2_winner_interior_equilibrium_and_no_starvation() -> None:
 def test_7_zero_garbage_vocab_pollution() -> None:
     """Near-zero probability garbage tokens must receive near-zero Tsallis-2 gradient."""
     eta = 1.125
-    # Token 0 = 0.96 (winner), Token 1 = 0.039 (plausible alt), Tokens 2..99 = garbage (~1e-5 each)
-    probs = [0.96, 0.039] + [0.001 / 98.0] * 98
+    # Token 0 = 0.98 (above V=2 equilibrium 0.962), Token 1 = 0.019 (plausible alt), Tokens 2..99 = garbage (~1e-5 each)
+    probs = [0.98, 0.019] + [0.001 / 98.0] * 98
     z = torch.tensor([math.log(x) for x in probs], dtype=torch.float64, requires_grad=True)
     p = torch.softmax(z, dim=-1)
     anchor = -torch.log(p[0]) + 0.5 * eta * ((p * p).sum() - 1.0)
