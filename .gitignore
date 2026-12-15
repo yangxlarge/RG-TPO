@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+*.log
+*.pid
+
+# Large local artifacts, symlinks & experiment outputs
+models/
+data/
+outputs/
+logs/
+eval_results/
+checkpoints/
+wandb/
+.cache/
