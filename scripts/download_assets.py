@@ -99,14 +99,37 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
 
     api = f"https://www.modelscope.cn/api/v1/models/{ms_repo}"
     manifest_url = f"{api}/repo/files?Revision=master&Recursive=true"
+    manifest_file = state_dir / "manifest.json"
     print(f"[ModelScope] Fetching manifest: {ms_repo}", flush=True)
 
-    req = urllib.request.Request(manifest_url, headers={"User-Agent": "RG-TPO-Downloader/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        meta = json.loads(resp.read().decode("utf-8"))
-
-    if meta.get("Code") != 200:
-        raise RuntimeError(f"ModelScope API error for {ms_repo}: {meta}")
+    meta = None
+    last_err: Exception | None = None
+    for attempt in range(1, 9):
+        try:
+            subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--retry", "3",
+                    "--retry-delay", "3",
+                    "--connect-timeout", "20",
+                    "--max-time", "90",
+                    manifest_url,
+                    "-o", str(manifest_file),
+                ],
+                check=True,
+            )
+            meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if meta.get("Code") == 200:
+                break
+            raise RuntimeError(f"ModelScope API error for {ms_repo}: {meta}")
+        except Exception as e:
+            last_err = e
+            print(f"[ModelScope] Manifest attempt {attempt}/8 failed for {ms_repo}: {e}", flush=True)
+            import time
+            time.sleep(min(20, 3 * attempt))
+    if meta is None or meta.get("Code") != 200:
+        raise RuntimeError(f"Failed to fetch manifest for {ms_repo}: {last_err}")
 
     files = [f for f in meta["Data"]["Files"] if f.get("Type") == "blob"]
     # Skip large duplicate PyTorch .bin weights if safetensors exist
@@ -160,19 +183,29 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
             "--input-file", str(aria2_input),
             "--continue=true",
             "--auto-file-renaming=false",
-            "--allow-overwrite=true",
+            "--allow-overwrite=false",
+            "--file-allocation=none",
             "--check-integrity=true",
-            "--max-tries=10",
-            "--retry-wait=5",
-            "--timeout=60",
-            "--connect-timeout=30",
+            "--max-tries=20",
+            "--retry-wait=8",
+            "--timeout=90",
+            "--connect-timeout=25",
             f"--max-concurrent-downloads={max_concurrent}",
             f"--split={max_conn}",
             f"--max-connection-per-server={max_conn}",
-            "--summary-interval=15",
-            "--console-log-level=notice",
+            "--summary-interval=20",
+            "--show-console-readout=false",
+            "--enable-color=false",
         ]
-        subprocess.run(cmd, check=True)
+        for attempt in range(1, 6):
+            rc = subprocess.run(cmd).returncode
+            if rc == 0:
+                break
+            print(f"[ModelScope] aria2c attempt {attempt}/5 exited rc={rc} for {ms_repo}, retrying...", flush=True)
+            import time
+            time.sleep(5)
+        else:
+            raise RuntimeError(f"aria2c failed after 5 attempts for {ms_repo}")
     else:
         for item in files:
             rel = Path(item["Path"])
