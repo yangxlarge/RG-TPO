@@ -50,13 +50,43 @@ DATASETS: Dict[str, Dict[str, str]] = {
         "subdir": "llm_dpo/raw/llama3-ultrafeedback-armorm",
         "hf_repo": "princeton-nlp/llama3-ultrafeedback-armorm",
         "ms_repo": "princeton-nlp/llama3-ultrafeedback-armorm",
+        "link_rel": "data/raw/track1_llama3_ultrafeedback_armorm",
         "role": "Track 1 Training Dataset (~60K pairs, Llama-3-8B-Instruct + ArmoRM)",
     },
     "track2_ultrafeedback_binarized": {
         "subdir": "llm_dpo/raw/ultrafeedback_binarized",
         "hf_repo": "HuggingFaceH4/ultrafeedback_binarized",
         "ms_repo": "HuggingFaceH4/ultrafeedback_binarized",
+        "link_rel": "data/raw/track2_ultrafeedback_binarized",
         "role": "Track 2 Training Dataset (~61K pairs, Cross-Model Off-Policy)",
+    },
+    "eval_alpaca_eval_2": {
+        "subdir": "llm_dpo/eval/alpaca_eval_2",
+        "hf_repo": "tatsu-lab/alpaca_eval",
+        "ms_repo": "AI-ModelScope/alpaca_eval",
+        "link_rel": "data/eval/alpaca_eval_2",
+        "role": "AlpacaEval 2 (805 Prompts & GPT-4 Reference Outputs)",
+    },
+    "eval_arena_hard_auto": {
+        "subdir": "llm_dpo/eval/arena-hard-auto",
+        "hf_repo": "lmarena-ai/arena-hard-auto",
+        "ms_repo": "lmarena-ai/arena-hard-auto",
+        "link_rel": "data/eval/arena-hard-auto",
+        "role": "Arena-Hard v0.1/v2.0 Benchmark Prompts & Reference Answers",
+    },
+    "eval_ifeval": {
+        "subdir": "llm_dpo/eval/ifeval",
+        "hf_repo": "google/IFEval",
+        "ms_repo": "google/IFEval",
+        "link_rel": "data/eval/ifeval",
+        "role": "IFEval Objective Deterministic Instruction-Following Benchmark",
+    },
+    "eval_gsm8k": {
+        "subdir": "llm_dpo/eval/gsm8k",
+        "hf_repo": "openai/gsm8k",
+        "ms_repo": "AI-ModelScope/gsm8k",
+        "link_rel": "data/eval/gsm8k",
+        "role": "GSM8K Objective Math Reasoning Guardrail Benchmark",
     },
 }
 
@@ -155,18 +185,31 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
     print(f"[ModelScope] Verified download complete: {target_dir}", flush=True)
 
 
-def download_hf_dataset(hf_repo: str, target_dir: Path, hf_endpoint: str) -> None:
-    """Download a HuggingFace dataset repository using huggingface_hub or git clone."""
+def download_dataset_asset(ms_repo: str, hf_repo: str, target_dir: Path, hf_endpoint: str) -> None:
+    """Download dataset via ModelScope SDK first, falling back to HuggingFace Hub."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    if ms_repo:
+        try:
+            print(f"[ModelScope Dataset] Downloading {ms_repo} -> {target_dir}", flush=True)
+            py_ms = (
+                "from modelscope.hub.snapshot_download import snapshot_download; "
+                f"snapshot_download(repo_id={ms_repo!r}, repo_type='dataset', local_dir={str(target_dir)!r})"
+            )
+            subprocess.run([sys.executable, "-c", py_ms], check=True)
+            print(f"[ModelScope Dataset] Complete: {target_dir}", flush=True)
+            return
+        except Exception as e:
+            print(f"[Warn] ModelScope dataset download failed for {ms_repo}: {e}; trying HF fallback...", flush=True)
+
     env = os.environ.copy()
     if hf_endpoint:
         env["HF_ENDPOINT"] = hf_endpoint
-    print(f"[Dataset] Downloading {hf_repo} -> {target_dir} (HF_ENDPOINT={env.get('HF_ENDPOINT', 'default')})", flush=True)
-    py_code = (
+    print(f"[HF Dataset] Downloading {hf_repo} -> {target_dir} (HF_ENDPOINT={env.get('HF_ENDPOINT', 'default')})", flush=True)
+    py_hf = (
         "from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id={hf_repo!r}, repo_type='dataset', local_dir={str(target_dir)!r})"
     )
-    subprocess.run([sys.executable, "-c", py_code], env=env, check=True)
+    subprocess.run([sys.executable, "-c", py_hf], env=env, check=True)
 
 
 def ensure_symlink(link_path: Path, target_path: Path) -> None:
@@ -212,14 +255,14 @@ def main() -> None:
         for key in args.datasets:
             spec = DATASETS[key]
             dst = datasets_root / spec["subdir"]
-            download_hf_dataset(spec["hf_repo"], dst, hf_endpoint=args.hf_endpoint)
-            ensure_symlink(project_dir / "data" / "raw" / key, dst)
+            download_dataset_asset(spec.get("ms_repo", ""), spec["hf_repo"], dst, hf_endpoint=args.hf_endpoint)
+            link_rel = spec.get("link_rel", f"data/raw/{key}")
+            ensure_symlink(project_dir / link_rel, dst)
 
-    # Also ensure processed & eval directories exist and are linked cleanly
-    for sub in ["processed", "eval"]:
-        shared_sub = datasets_root / "llm_dpo" / sub
-        shared_sub.mkdir(parents=True, exist_ok=True)
-        ensure_symlink(project_dir / "data" / sub, shared_sub)
+    # Also ensure processed directory exists and is linked cleanly
+    shared_proc = datasets_root / "llm_dpo" / "processed"
+    shared_proc.mkdir(parents=True, exist_ok=True)
+    ensure_symlink(project_dir / "data" / "processed", shared_proc)
 
     print("\n[Done] Asset download and project directory symlinks ready.", flush=True)
 
