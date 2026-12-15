@@ -111,7 +111,7 @@ def forward_pair_stats(
     chunk_size: int,
     use_checkpoint: bool,
 ) -> tuple[SequenceStats, SequenceStats]:
-    """Run 1x batched forward pass over [winners; losers] and return split SequenceStats."""
+    """Run 1x batched forward pass over [winners; losers] with a SINGLE lm_head autograd call."""
     backbone, lm_head = _get_backbone_and_lm_head(model)
     outputs = backbone(
         input_ids=input_ids,
@@ -122,23 +122,32 @@ def forward_pair_stats(
     hidden = outputs.last_hidden_state  # (2B, L, H)
     bsz = input_ids.shape[0] // 2
 
-    stats_w = compute_chunked_seq_stats(
-        hidden[:bsz],
+    # Single unified call over all 2B sequences guarantees lm_head.weight receives
+    # exactly ONE gradient accumulation event per backward (DeepSpeed ZeRO-2/3 safe).
+    all_stats = compute_chunked_seq_stats(
+        hidden,
         lm_head,
-        labels[:bsz],
+        labels,
         need_purity_grad=need_purity_grad,
         shift_labels=True,
         chunk_size=chunk_size,
         use_checkpoint=use_checkpoint,
     )
-    stats_l = compute_chunked_seq_stats(
-        hidden[bsz:],
-        lm_head,
-        labels[bsz:],
-        need_purity_grad=False,
-        shift_labels=True,
-        chunk_size=chunk_size,
-        use_checkpoint=use_checkpoint,
+    stats_w = SequenceStats(
+        pbar=all_stats.pbar[:bsz],
+        avg_logp=all_stats.avg_logp[:bsz],
+        sum_logp=all_stats.sum_logp[:bsz],
+        avg_purity=all_stats.avg_purity[:bsz],
+        avg_shannon_ent=all_stats.avg_shannon_ent[:bsz],
+        num_tokens=all_stats.num_tokens[:bsz],
+    )
+    stats_l = SequenceStats(
+        pbar=all_stats.pbar[bsz:],
+        avg_logp=all_stats.avg_logp[bsz:],
+        sum_logp=all_stats.sum_logp[bsz:],
+        avg_purity=all_stats.avg_purity[bsz:],
+        avg_shannon_ent=all_stats.avg_shannon_ent[bsz:],
+        num_tokens=all_stats.num_tokens[bsz:],
     )
     return stats_w, stats_l
 
@@ -303,12 +312,12 @@ def main() -> None:
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation=args.attn_implementation,
     )
     model.config.use_cache = False
     if args.gradient_checkpointing:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
 
     # Load frozen reference model ONLY for Original DPO (zero extra VRAM for RG-TPO / SimPO / AlphaPO!)
     ref_model = None
@@ -316,7 +325,7 @@ def main() -> None:
         accelerator.print("[RG-TPO Trainer] Loading frozen reference model for Original DPO...")
         ref_model = AutoModelForCausalLM.from_pretrained(
             args.model_name_or_path,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             attn_implementation=args.attn_implementation,
         )
         ref_model.config.use_cache = False
