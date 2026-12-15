@@ -63,40 +63,58 @@ def test_2_tau_invariant_tie_calibration() -> None:
 
 def test_3_exact_finite_difference_gradients() -> None:
     torch.manual_seed(7)
-    lw = torch.randn(2, 6, 12, dtype=torch.float64, requires_grad=True)
-    ll = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    lw32 = torch.randn(2, 6, 12, dtype=torch.float32, requires_grad=True)
+    ll32 = torch.randn(2, 5, 12, dtype=torch.float32, requires_grad=True)
     yw = torch.tensor([[-100, -100, 1, 3, 5, 2], [-100, 0, 2, 4, 6, -100]])
     yl = torch.tensor([[-100, 2, 4, 1, 0], [-100, -100, 3, 5, 7]])
 
-    # Note: rg_tpo casts internally to float32, so test with float32 tolerance (~1e-4)
-    lw32 = lw.detach().float().requires_grad_(True)
-    ll32 = ll.detach().float().requires_grad_(True)
-    loss, _ = rg_tpo_loss_and_stats(lw32, yw, ll32, yl, tau=0.50)
+    tau = 0.50
+    eta = 1.0 + 0.25 * tau
+    loss, _ = rg_tpo_loss_and_stats(lw32, yw, ll32, yl, tau=tau)
     loss.backward()
 
-    # Check exact analytical vs autograd on masked tokens (must be strictly 0)
+    # Masked tokens must have identically zero gradient
     assert lw32.grad[0, 0].abs().max().item() == 0.0
     assert lw32.grad[1, 5].abs().max().item() == 0.0
     assert ll32.grad[0, 0].abs().max().item() == 0.0
 
-    # Check finite differences on active tokens
-    eps = 1e-3
-    for name, base, y, grad, is_w in [("w", lw32.detach(), yw, lw32.grad, True), ("l", ll32.detach(), yl, ll32.grad, False)]:
-        for b, t, v in [(0, 3, 3), (0, 3, 7), (1, 2, 2)]:
-            if y[b, t].item() == -100:
-                continue
-            p_plus = base.clone(); p_plus[b, t, v] += eps
-            p_minus = base.clone(); p_minus[b, t, v] -= eps
-            if is_w:
-                lp, _ = rg_tpo_loss_and_stats(p_plus, yw, ll32.detach(), yl, tau=0.50)
-                lm, _ = rg_tpo_loss_and_stats(p_minus, yw, ll32.detach(), yl, tau=0.50)
-            else:
-                lp, _ = rg_tpo_loss_and_stats(lw32.detach(), yw, p_plus, yl, tau=0.50)
-                lm, _ = rg_tpo_loss_and_stats(lw32.detach(), yw, p_minus, yl, tau=0.50)
-            fd = (lp.item() - lm.item()) / (2 * eps)
-            ag = grad[b, t, v].item()
-            assert abs(fd - ag) < 2e-3, f"FD mismatch on {name}[{b},{t},{v}]: fd={fd}, ag={ag}"
-    print("[PASS] Test 3: Exact finite-difference gradients & strict prompt/pad masking")
+    # Verify EXACT closed-form analytical logit gradients against autograd (accounting for sg(s_pair))
+    with torch.no_grad():
+        pw_dist = torch.softmax(lw32, dim=-1)
+        pl_dist = torch.softmax(ll32, dim=-1)
+        mask_w = yw != -100
+        mask_l = yl != -100
+        nw = mask_w.sum(dim=-1).float()
+        nl = mask_l.sum(dim=-1).float()
+
+        p_w_tok = pw_dist.gather(-1, yw.clamp(min=0).unsqueeze(-1)).squeeze(-1) * mask_w
+        p_l_tok = pl_dist.gather(-1, yl.clamp(min=0).unsqueeze(-1)).squeeze(-1) * mask_l
+        pbar_w = p_w_tok.sum(dim=-1) / nw
+        pbar_l = p_l_tok.sum(dim=-1) / nl
+        s_pair = (0.5 * (pbar_w + pbar_l)).clamp(min=1e-3)
+        m_tilde = (pbar_w - pbar_l) / s_pair
+        wp = RGTPO_C0 / (torch.cosh(m_tilde / tau - 0.5) ** 2)
+
+        B = lw32.shape[0]
+        # Analytical winner logit gradient:
+        # dL/dz_{w,t} = (1 / (2 * B * |y_w|)) * [ -wp * (p_w_tok / s_pair) * (e_y - p)
+        #                                          - (e_y - p) + eta * p * (p - ||p||_2^2) ]
+        onehot_w = torch.nn.functional.one_hot(yw.clamp(min=0), num_classes=12).float()
+        purity_w = (pw_dist ** 2).sum(dim=-1, keepdim=True)
+        g_pref_w = -(wp / (2.0 * B * nw * s_pair)).view(B, 1, 1) * p_w_tok.unsqueeze(-1) * (onehot_w - pw_dist)
+        g_anc_w = (1.0 / (2.0 * B * nw)).view(B, 1, 1) * (-(onehot_w - pw_dist) + eta * pw_dist * (pw_dist - purity_w))
+        exact_gw = (g_pref_w + g_anc_w) * mask_w.unsqueeze(-1).float()
+
+        # Analytical loser logit gradient:
+        # dL/dz_{l,t} = +(wp / (2 * B * |y_l| * s_pair)) * p_l_tok * (e_y - p)
+        onehot_l = torch.nn.functional.one_hot(yl.clamp(min=0), num_classes=12).float()
+        exact_gl = (wp / (2.0 * B * nl * s_pair)).view(B, 1, 1) * p_l_tok.unsqueeze(-1) * (onehot_l - pl_dist) * mask_l.unsqueeze(-1).float()
+
+        max_err_w = (lw32.grad - exact_gw).abs().max().item()
+        max_err_l = (ll32.grad - exact_gl).abs().max().item()
+        assert max_err_w < 1e-6, f"Winner analytical grad mismatch: {max_err_w}"
+        assert max_err_l < 1e-6, f"Loser analytical grad mismatch: {max_err_l}"
+    print(f"[PASS] Test 3: Exact closed-form analytical logit gradients (max_err_w={max_err_w:.2e}, max_err_l={max_err_l:.2e})")
 
 
 def test_4_token_level_anti_squeezing() -> None:
