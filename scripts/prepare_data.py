@@ -151,8 +151,28 @@ def main() -> None:
 
     print(f"[Prepare] Loading dataset from {args.raw_dataset_dir}...", flush=True)
     if raw_path.exists():
-        # Support standard HF parquet directories
-        ds_dict = load_dataset("parquet", data_dir=str(raw_path)) if any(raw_path.rglob("*.parquet")) else load_dataset(str(raw_path))
+        parquets = sorted(raw_path.rglob("*.parquet"))
+        if parquets:
+            # Avoid mixing incompatible splits (e.g., ultrafeedback_binarized has train_prefs/train_sft/train_gen)
+            data_files: Dict[str, List[str]] = {}
+            prefs_train = [str(x) for x in parquets if x.name.startswith("train_prefs")]
+            prefs_test = [str(x) for x in parquets if x.name.startswith("test_prefs")]
+            if prefs_train:
+                data_files["train_prefs"] = prefs_train
+                if prefs_test:
+                    data_files["test_prefs"] = prefs_test
+            else:
+                gen_train = [str(x) for x in parquets if x.name.startswith("train")]
+                gen_test = [str(x) for x in parquets if x.name.startswith(("test", "val"))]
+                if gen_train:
+                    data_files["train"] = gen_train
+                if gen_test:
+                    data_files["test"] = gen_test
+                if not data_files:
+                    data_files["train"] = [str(x) for x in parquets]
+            ds_dict = load_dataset("parquet", data_files=data_files)
+        else:
+            ds_dict = load_dataset(str(raw_path))
     else:
         ds_dict = load_dataset(args.raw_dataset_dir)
 
