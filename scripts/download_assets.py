@@ -141,6 +141,7 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
     files.sort(key=lambda x: (1 if x["Path"].endswith(".safetensors") else 0, x.get("Size", 0)))
 
     aria2_lines: List[str] = []
+    small_files: List[Dict] = []
     total_bytes = 0
     for item in files:
         rel = Path(item["Path"])
@@ -156,6 +157,11 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
         if dst.exists() and size > 0 and dst.stat().st_size == size:
             continue
 
+        # Small non-LFS files (< 32 MiB) fetch cleanly via ModelScope SDK (avoids CN=1 aria2c stall)
+        if size < 32 * 1024 * 1024 and not item["Path"].endswith(".safetensors"):
+            small_files.append(item)
+            continue
+
         q = urllib.parse.urlencode({"Revision": "master", "FilePath": item["Path"]})
         url = f"{api}/repo?{q}"
         aria2_lines.append(url)
@@ -166,9 +172,25 @@ def download_modelscope_model(ms_repo: str, target_dir: Path, max_conn: int = 4,
 
     print(
         f"[ModelScope] {ms_repo}: {len(files)} files ({total_bytes / (1024**3):.2f} GiB total), "
-        f"{len(aria2_lines) // 3} pending.",
+        f"{len(small_files)} small + {len(aria2_lines) // 4} large shards pending.",
         flush=True,
     )
+
+    if small_files:
+        for item in small_files:
+            rel_path = item["Path"]
+            dst = target_dir / rel_path
+            aria_meta = Path(str(dst) + ".aria2")
+            if aria_meta.exists():
+                aria_meta.unlink(missing_ok=True)
+                dst.unlink(missing_ok=True)
+            print(f"[ModelScope SDK] Fetching small file: {ms_repo}/{rel_path}", flush=True)
+            py_small = (
+                "from modelscope.hub.file_download import model_file_download; "
+                f"model_file_download(model_id={ms_repo!r}, file_path={rel_path!r}, local_dir={str(target_dir)!r})"
+            )
+            subprocess.run([sys.executable, "-c", py_small], check=True)
+
     if not aria2_lines:
         print(f"[ModelScope] Already complete: {target_dir}", flush=True)
         return
