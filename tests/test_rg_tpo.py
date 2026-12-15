@@ -121,8 +121,8 @@ def test_4_token_level_anti_squeezing() -> None:
     """Verify loser gradient norm vanishes linearly as p_t(y_l) -> 0 while SimPO stays O(1)."""
     V = 64
     L = 8
-    logits_w = torch.zeros(1, L, V)
-    logits_w[:, :, 0] = 2.0  # pbar_w ~ 0.105
+    logits_w = torch.full((1, L, V), math.log((1.0 - 0.35) / (V - 1)))
+    logits_w[:, :, 0] = math.log(0.35)  # pbar_w == 0.35 (near tie with fluent loser)
     yw = torch.zeros(1, L, dtype=torch.long)
     yl = torch.zeros(1, L, dtype=torch.long)
 
