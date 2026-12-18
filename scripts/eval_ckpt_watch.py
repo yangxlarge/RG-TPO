@@ -63,8 +63,54 @@ def _infer_track(run_dir: Path) -> Tuple[str, str, int]:
     return "track1", str(REPO_DIR / "models" / "llama3_8b_instruct"), 467
 
 
+def _pick_idle_gpu(min_free_gb: float = 90.0) -> Optional[str]:
+    """Return GPU index with maximum free memory (>= min_free_gb and util <= 10%), else None."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    best_idx: Optional[str] = None
+    best_free = -1.0
+    for ln in out.splitlines():
+        parts = [x.strip() for x in ln.split(",")]
+        if len(parts) < 3:
+            continue
+        idx, free_mib, util = parts[0], float(parts[1]), float(parts[2])
+        free_gb = free_mib / 1024.0
+        if free_gb >= min_free_gb and util <= 10.0 and free_gb > best_free:
+            best_free = free_gb
+            best_idx = idx
+    return best_idx
+
+
+def _resolve_env(args: argparse.Namespace) -> Optional[Dict[str, str]]:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["TOKENIZERS_PARALLELISM"] = "false"
+    if args.gpu == "auto":
+        gid = _pick_idle_gpu(min_free_gb=args.min_free_gb)
+        if gid is None:
+            print(
+                f"[EvalWatch] No idle GPU with >= {args.min_free_gb:.0f} GiB free right now; waiting...",
+                flush=True,
+            )
+            return None
+        env["CUDA_VISIBLE_DEVICES"] = gid
+    elif args.gpu:
+        env["CUDA_VISIBLE_DEVICES"] = args.gpu
+    return env
+
+
 def _run_cmd(cmd: List[str], env: Dict[str, str]) -> None:
-    print("[EvalWatch] $", " ".join(cmd), flush=True)
+    print(f"[EvalWatch | GPU={env.get('CUDA_VISIBLE_DEVICES', 'default')}] $", " ".join(cmd), flush=True)
     subprocess.run(cmd, env=env, check=True)
 
 
@@ -76,6 +122,7 @@ def ensure_base_eval(
     rm_model_path: Path,
     eval_root: Path,
     python_bin: str,
+    gpu_mem_util: float,
     env: Dict[str, str],
 ) -> Tuple[Path, Dict[str, Any]]:
     base_dir = eval_root / f"base_{track}" / "alpaca_eval_2"
@@ -99,6 +146,8 @@ def ensure_base_eval(
                 "0.0",
                 "--max_tokens",
                 "2048",
+                "--gpu_memory_utilization",
+                str(gpu_mem_util),
                 "--seed",
                 "42",
             ],
@@ -149,7 +198,7 @@ def _append_curve(curve_path: Path, record: Dict[str, Any]) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def evaluate_once(args: argparse.Namespace, env: Dict[str, str]) -> int:
+def evaluate_once(args: argparse.Namespace) -> int:
     outputs_dir = Path(args.outputs_dir)
     eval_root = Path(args.eval_root)
     prompts_file = Path(args.prompts_file)
@@ -157,15 +206,21 @@ def evaluate_once(args: argparse.Namespace, env: Dict[str, str]) -> int:
 
     # Always make sure Track 1 Base is evaluated first if requested
     if args.ensure_base_track1:
-        ensure_base_eval(
-            track="track1",
-            base_model_path=str(REPO_DIR / "models" / "llama3_8b_instruct"),
-            prompts_file=prompts_file,
-            rm_model_path=rm_model_path,
-            eval_root=eval_root,
-            python_bin=args.python_bin,
-            env=env,
-        )
+        base_summary_p = eval_root / "base_track1" / "alpaca_eval_2" / "summary.json"
+        if not base_summary_p.is_file():
+            env = _resolve_env(args)
+            if env is None:
+                return 0
+            ensure_base_eval(
+                track="track1",
+                base_model_path=str(REPO_DIR / "models" / "llama3_8b_instruct"),
+                prompts_file=prompts_file,
+                rm_model_path=rm_model_path,
+                eval_root=eval_root,
+                python_bin=args.python_bin,
+                gpu_mem_util=args.gpu_memory_utilization,
+                env=env,
+            )
 
     evaluated_count = 0
     if not outputs_dir.is_dir():
@@ -191,16 +246,28 @@ def evaluate_once(args: argparse.Namespace, env: Dict[str, str]) -> int:
 
         curve_path = run_dir / "eval_curve.jsonl"
         done_ckpts = _load_evaluated_ckpts(curve_path)
+        pending = [c for c in ckpts if c.name not in done_ckpts]
+        if not pending and "base-step-0" in done_ckpts:
+            continue
 
-        base_scores_jsonl, base_summary = ensure_base_eval(
-            track=track,
-            base_model_path=base_model_path,
-            prompts_file=prompts_file,
-            rm_model_path=rm_model_path,
-            eval_root=eval_root,
-            python_bin=args.python_bin,
-            env=env,
-        )
+        base_summary_p = eval_root / f"base_{track}" / "alpaca_eval_2" / "summary.json"
+        if base_summary_p.is_file():
+            base_scores_jsonl = eval_root / f"base_{track}" / "alpaca_eval_2" / "rm_scores.jsonl"
+            base_summary = json.loads(base_summary_p.read_text(encoding="utf-8"))
+        else:
+            env = _resolve_env(args)
+            if env is None:
+                return evaluated_count
+            base_scores_jsonl, base_summary = ensure_base_eval(
+                track=track,
+                base_model_path=base_model_path,
+                prompts_file=prompts_file,
+                rm_model_path=rm_model_path,
+                eval_root=eval_root,
+                python_bin=args.python_bin,
+                gpu_mem_util=args.gpu_memory_utilization,
+                env=env,
+            )
 
         # Ensure Step-0 Base anchor row is present in eval_curve.jsonl
         if "base-step-0" not in done_ckpts:
@@ -224,12 +291,14 @@ def evaluate_once(args: argparse.Namespace, env: Dict[str, str]) -> int:
             )
             done_ckpts.add("base-step-0")
 
-        for ckpt_dir in ckpts:
-            if ckpt_dir.name in done_ckpts:
-                continue
+        for ckpt_dir in pending:
             step = _extract_step(ckpt_dir)
             if step is None:
                 continue
+
+            env = _resolve_env(args)
+            if env is None:
+                return evaluated_count
 
             out_dir = eval_root / run_dir.name / ckpt_dir.name / "alpaca_eval_2"
             gen_jsonl = out_dir / "generations.jsonl"
@@ -252,6 +321,8 @@ def evaluate_once(args: argparse.Namespace, env: Dict[str, str]) -> int:
                         "0.0",
                         "--max_tokens",
                         "2048",
+                        "--gpu_memory_utilization",
+                        str(args.gpu_memory_utilization),
                         "--seed",
                         "42",
                     ],
@@ -323,28 +394,28 @@ def main() -> None:
         default=str(REPO_DIR / "models" / "skywork_rm_v2_qwen3_8b"),
     )
     p.add_argument("--python_bin", type=str, default=sys.executable)
-    p.add_argument("--gpu", type=str, default="", help="Optional CUDA_VISIBLE_DEVICES override (e.g. '4')")
+    p.add_argument("--gpu", type=str, default="auto", help="'auto' picks cleanest idle GPU, or explicit index like '5'")
+    p.add_argument("--min_free_gb", type=float, default=90.0, help="Minimum free VRAM (GiB) required in --gpu auto mode")
+    p.add_argument("--gpu_memory_utilization", type=float, default=0.35, help="vLLM memory fraction (~49GiB on 140G GPU)")
     p.add_argument("--run_filter", type=str, default="", help="Optional substring filter on run names")
     p.add_argument("--ensure_base_track1", action="store_true", default=True)
     p.add_argument("--watch", action="store_true", help="Continuously poll for newly saved checkpoints")
     p.add_argument("--poll_seconds", type=int, default=60)
     args = p.parse_args()
 
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    env["TOKENIZERS_PARALLELISM"] = "false"
-    if args.gpu:
-        env["CUDA_VISIBLE_DEVICES"] = args.gpu
-
     if not args.watch:
-        n = evaluate_once(args, env)
+        n = evaluate_once(args)
         print(f"[EvalWatch] Single pass complete ({n} new checkpoints evaluated).", flush=True)
         return
 
-    print(f"[EvalWatch] Watching {args.outputs_dir} on GPU={env.get('CUDA_VISIBLE_DEVICES', 'default')} every {args.poll_seconds}s...", flush=True)
+    print(
+        f"[EvalWatch] Watching {args.outputs_dir} (gpu={args.gpu}, min_free={args.min_free_gb:.0f}G, "
+        f"vllm_util={args.gpu_memory_utilization}) every {args.poll_seconds}s...",
+        flush=True,
+    )
     while True:
         try:
-            evaluate_once(args, env)
+            evaluate_once(args)
         except Exception as exc:
             print(f"[EvalWatch] ERROR during sweep: {exc}", file=sys.stderr, flush=True)
         time.sleep(args.poll_seconds)
