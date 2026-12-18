@@ -641,7 +641,14 @@ input[type="range"] {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   font-size: 11px; color: var(--text-2); padding-top: 2px;
 }
-.leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.leg-item {
+  display: inline-flex; align-items: center; gap: 5px;
+  cursor: pointer; padding: 2px 6px; border-radius: 5px;
+  border: 1px solid transparent; transition: all 0.12s ease; user-select: none;
+}
+.leg-item:hover { background: var(--card-hover); border-color: var(--border); }
+.leg-item.off { opacity: 0.42; text-decoration: line-through; }
+.leg-item.off .leg-dot { opacity: 0.35; }
 .leg-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
 .leg-val { color: var(--text); font-weight: 600; }
 
@@ -743,6 +750,7 @@ tr:hover td { background: var(--card-hover); }
 
     <button class="btn active" id="btnCkpt" title="Show saved checkpoint vertical lines">Ckpt Markers</button>
     <button class="btn" id="btnResetZoom" style="display:none">Reset Zoom</button>
+    <button class="btn" id="btnRestoreCharts" style="display:none"></button>
     <button class="btn" id="btnAutoRefresh" style="display:none">Auto 15s</button>
     <button class="btn" id="btnRefresh" style="display:none">↻ Refresh</button>
     <label class="btn" style="cursor:pointer" title="Overlay any local telemetry.jsonl">+ JSONL<input type="file" id="fileImport" accept=".jsonl,.json" style="display:none"></label>
@@ -898,7 +906,8 @@ const CHART_SECTIONS = [
 
 const state = {
   payload: EMBEDDED_DATA,
-  hiddenRuns: new Set(),
+  hiddenRuns: new Set(JSON.parse(localStorage.getItem('rgtpo_hidden_runs') || '[]')),
+  hiddenCharts: new Set(JSON.parse(localStorage.getItem('rgtpo_hidden_charts') || '[]')),
   focusedRun: null,
   hoveredRun: null,
   xAxis: 'step',
@@ -1012,6 +1021,20 @@ function statusBadgeClass(st) {
   return 'badge-stopped';
 }
 
+function saveHiddenPrefs() {
+  try {
+    localStorage.setItem('rgtpo_hidden_runs', JSON.stringify([...state.hiddenRuns]));
+    localStorage.setItem('rgtpo_hidden_charts', JSON.stringify([...state.hiddenCharts]));
+  } catch (_) {}
+}
+
+function toggleRunVisibility(name) {
+  if (state.hiddenRuns.has(name)) state.hiddenRuns.delete(name);
+  else state.hiddenRuns.add(name);
+  saveHiddenPrefs();
+  renderAll();
+}
+
 function renderTopStatus() {
   const runs = state.payload.runs || [];
   const running = runs.filter((r) => (r.status || '').toLowerCase().includes('run'));
@@ -1029,6 +1052,15 @@ function renderTopStatus() {
   const modeTag = LIVE_API ? 'Live Mode' : 'Standalone Snapshot';
   sub.textContent = `${modeTag} · Updated ${fmtTimeLocal(state.payload.generated_utc)}`;
   document.getElementById('btnResetZoom').style.display = state.zoomRange ? '' : 'none';
+  const btnRC = document.getElementById('btnRestoreCharts');
+  if (btnRC) {
+    if (state.hiddenCharts.size > 0) {
+      btnRC.style.display = '';
+      btnRC.textContent = `恢复隐藏图表 (${state.hiddenCharts.size})`;
+    } else {
+      btnRC.style.display = 'none';
+    }
+  }
 }
 
 function renderSidebar() {
@@ -1082,9 +1114,7 @@ function renderSidebar() {
     card.addEventListener('click', (e) => {
       if (e.target.dataset.toggle) {
         e.stopPropagation();
-        if (state.hiddenRuns.has(name)) state.hiddenRuns.delete(name);
-        else state.hiddenRuns.add(name);
-        renderAll();
+        toggleRunVisibility(name);
         return;
       }
       state.focusedRun = name;
@@ -1278,8 +1308,20 @@ function drawChart(container, legendEl, chart, isModal = false) {
   }
 
   if (!seriesList.length) {
-    container.innerHTML = '<div class="chart-empty">等待数据点 (将在下一次 logging/eval 自动绘制)...</div>';
-    if (legendEl) legendEl.innerHTML = '';
+    container.innerHTML = '<div class="chart-empty">当前已隐藏所有曲线或暂无数据点（点击下方图例可重新开启）</div>';
+    if (legendEl) {
+      const allLegRuns = sidebarRuns().map((r) => {
+        const pts = getSeries(r, chart);
+        return pts.length ? { run: r, lastY: pts[pts.length - 1].y } : null;
+      }).filter(Boolean);
+      legendEl.innerHTML = allLegRuns.map((item) => {
+        const isOff = state.hiddenRuns.has(item.run.name);
+        return `<span class="leg-item ${isOff ? 'off' : ''}" data-leg-toggle="${item.run.name}" title="点击隐藏/显示该曲线"><span class="leg-dot" style="background:${item.run._color}"></span><span>${item.run.name}</span><span class="leg-val mono">${fmtNum(item.lastY, chart)}</span></span>`;
+      }).join('');
+      legendEl.querySelectorAll('[data-leg-toggle]').forEach((el) => {
+        el.addEventListener('click', () => toggleRunVisibility(el.dataset.legToggle));
+      });
+    }
     return;
   }
 
@@ -1409,10 +1451,21 @@ function drawChart(container, legendEl, chart, isModal = false) {
   container.innerHTML = svg;
 
   if (legendEl) {
-    legendEl.innerHTML = seriesList.map((s) => {
-      const last = s.pts[s.pts.length - 1];
-      return `<span class="leg-item"><span class="leg-dot" style="background:${s.run._color}"></span><span>${s.run.name}</span><span class="leg-val mono">${fmtNum(last.sy, chart)}</span></span>`;
+    // Include both visible and hidden runs that have data for this chart so hidden curves can be toggled back on!
+    const allLegRuns = sidebarRuns().map((r) => {
+      const pts = getSeries(r, chart);
+      return pts.length ? { run: r, lastY: pts[pts.length - 1].y } : null;
+    }).filter(Boolean);
+    legendEl.innerHTML = allLegRuns.map((item) => {
+      const isOff = state.hiddenRuns.has(item.run.name);
+      return `<span class="leg-item ${isOff ? 'off' : ''}" data-leg-toggle="${item.run.name}" title="点击隐藏/显示该曲线"><span class="leg-dot" style="background:${item.run._color}"></span><span>${item.run.name}</span><span class="leg-val mono">${fmtNum(item.lastY, chart)}</span></span>`;
     }).join('');
+    legendEl.querySelectorAll('[data-leg-toggle]').forEach((el) => {
+      const rname = el.dataset.legToggle;
+      el.addEventListener('click', () => toggleRunVisibility(rname));
+      el.addEventListener('mouseenter', () => { state.hoveredRun = rname; updateHoverDimming(); });
+      el.addEventListener('mouseleave', () => { state.hoveredRun = null; updateHoverDimming(); });
+    });
   }
 
   const svgEl = container.querySelector('svg');
@@ -1602,7 +1655,7 @@ function buildSectionsDOM() {
         </div>
         <div class="chart-grid ${state.cols === 3 ? 'cols-3' : ''}">
           ${sec.charts.map((c) => `
-            <div class="chart-card" data-chart-card="${c.id}">
+            <div class="chart-card" data-chart-card="${c.id}" style="${state.hiddenCharts.has(c.id) ? 'display:none' : ''}">
               <div class="chart-head">
                 <div class="chart-title-wrap">
                   <div class="chart-title">${c.title}</div>
@@ -1612,6 +1665,7 @@ function buildSectionsDOM() {
                   <button class="icon-btn ${state.logCharts.has(c.id) ? 'active' : ''}" data-log="${c.id}">Log</button>
                   <button class="icon-btn" data-png="${c.id}">PNG</button>
                   <button class="icon-btn" data-expand="${c.id}" title="Fullscreen">⤢</button>
+                  <button class="icon-btn" data-hide-chart="${c.id}" title="隐藏此图表">✕</button>
                 </div>
               </div>
               <div class="chart-svg-wrap" id="chart_${c.id}"></div>
@@ -1639,6 +1693,17 @@ function buildSectionsDOM() {
   });
   host.querySelectorAll('[data-expand]').forEach((btn) => {
     btn.addEventListener('click', () => openModal(btn.dataset.expand));
+  });
+  host.querySelectorAll('[data-hide-chart]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.hideChart;
+      state.hiddenCharts.add(id);
+      saveHiddenPrefs();
+      const card = host.querySelector(`[data-chart-card="${id}"]`);
+      if (card) card.style.display = 'none';
+      renderTopStatus();
+      toast('已隐藏图表（顶部栏可一键恢复）');
+    });
   });
 }
 
@@ -1823,6 +1888,14 @@ function bindUI() {
     renderCharts();
   });
 
+  document.getElementById('btnRestoreCharts').addEventListener('click', () => {
+    state.hiddenCharts.clear();
+    saveHiddenPrefs();
+    document.querySelectorAll('[data-chart-card]').forEach((el) => { el.style.display = ''; });
+    renderTopStatus();
+    setTimeout(renderCharts, 20);
+  });
+
   document.getElementById('btnTheme').addEventListener('click', () => {
     const html = document.documentElement;
     const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
@@ -1851,10 +1924,12 @@ function bindUI() {
 
   document.getElementById('btnShowAll').addEventListener('click', () => {
     state.hiddenRuns.clear();
+    saveHiddenPrefs();
     renderAll();
   });
   document.getElementById('btnHideAll').addEventListener('click', () => {
     (state.payload.runs || []).forEach((r) => state.hiddenRuns.add(r.name));
+    saveHiddenPrefs();
     renderAll();
   });
 
