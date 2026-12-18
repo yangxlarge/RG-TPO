@@ -487,10 +487,6 @@ input[type="range"] {
 }
 .workspace.sidebar-collapsed { grid-template-columns: 0 1fr; }
 .workspace.sidebar-collapsed .sidebar { display: none; }
-@media (max-width: 1024px) {
-  .workspace { grid-template-columns: 1fr; }
-  .sidebar { border-right: none; border-bottom: 1px solid var(--border); max-height: 360px; }
-}
 
 /* Left Sidebar: W&B Runs Table */
 .sidebar {
@@ -499,7 +495,16 @@ input[type="range"] {
   padding: 12px;
   display: flex; flex-direction: column; gap: 10px;
   overflow-y: auto; max-height: calc(100vh - 53px);
-  position: sticky; top: 53px;
+  position: sticky; top: 53px; z-index: 10;
+}
+@media (max-width: 1024px) {
+  .topbar { position: static; }
+  .workspace { grid-template-columns: 1fr; }
+  .sidebar {
+    position: static; top: auto;
+    border-right: none; border-bottom: 1px solid var(--border);
+    max-height: none; overflow-y: visible;
+  }
 }
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; }
 .sidebar-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-2); }
@@ -1350,9 +1355,10 @@ function drawChart(container, legendEl, chart, isModal = false) {
     }
   }
 
-  // Checkpoint markers
+  // Checkpoint markers (short labels + collision suppression)
   if (state.showCkpt) {
     const drawn = new Set();
+    const labelXs = [];
     for (const s of seriesList) {
       for (const ck of s.run.checkpoints || []) {
         if (!ck.step) continue;
@@ -1362,8 +1368,15 @@ function drawChart(container, legendEl, chart, isModal = false) {
         if (drawn.has(key)) continue;
         drawn.add(key);
         const cx = sx(cxVal);
-        svg += `<line x1="${cx.toFixed(1)}" y1="${pad.t}" x2="${cx.toFixed(1)}" y2="${H - pad.b}" stroke="${s.run._color}" stroke-opacity="0.38" stroke-dasharray="3 3" stroke-width="1"/>`;
-        svg += `<text x="${(cx + 3).toFixed(1)}" y="${pad.t + 10}" fill="${s.run._color}" fill-opacity="0.8" font-size="9" font-family="var(--font-mono)">${ck.name.replace('checkpoint-', '')}</text>`;
+        svg += `<line x1="${cx.toFixed(1)}" y1="${pad.t}" x2="${cx.toFixed(1)}" y2="${H - pad.b}" stroke="${s.run._color}" stroke-opacity="0.35" stroke-dasharray="3 3" stroke-width="1"/>`;
+        if (!labelXs.some((prevX) => Math.abs(prevX - cx) < 36)) {
+          labelXs.push(cx);
+          const epMatch = ck.name.match(/epoch-(\d+)/);
+          const shortLbl = epMatch ? `ep${epMatch[1]}` : `s${ck.step}`;
+          const anchor = cx > W - pad.r - 34 ? 'end' : 'start';
+          const lx = anchor === 'end' ? cx - 3 : cx + 3;
+          svg += `<text x="${lx.toFixed(1)}" y="${pad.t + 10}" text-anchor="${anchor}" fill="${s.run._color}" fill-opacity="0.85" font-size="9" font-family="var(--font-mono)">${shortLbl}</text>`;
+        }
       }
     }
   }
