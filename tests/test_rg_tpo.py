@@ -102,10 +102,11 @@ def test_3_exact_analytical_logit_gradients() -> None:
         onehot_l = F.one_hot(yl.clamp(min=0), num_classes=12).float()
 
         # Analytical gradient:
-        # dL/dz_{w,t} = -(1 / (B * |y_w|)) * w_bell * 4 * sigma(+2*Delta) * (e_y - p)
-        # dL/dz_{l,t} = +(1 / (B * |y_l|)) * w_bell * 4 * sigma(-2*Delta) * (e_y - p)
-        exact_gw = -(w_bell * 4.0 * sig_pos / (B * nw)).view(B, 1, 1) * (onehot_w - pw_dist) * mask_w.unsqueeze(-1).float()
-        exact_gl = +(w_bell * 4.0 * sig_neg / (B * nl)).view(B, 1, 1) * (onehot_l - pl_dist) * mask_l.unsqueeze(-1).float()
+        # dL/dm_tilde = -0.5 * w_bell,  dm_tilde/dlw = 4*sigma(+2*Delta),  dm_tilde/dll = -4*sigma(-2*Delta)
+        # => dL/dz_{w,t} = -(1 / (B * |y_w|)) * w_bell * 2 * sigma(+2*Delta) * (e_y - p)
+        # => dL/dz_{l,t} = +(1 / (B * |y_l|)) * w_bell * 2 * sigma(-2*Delta) * (e_y - p)
+        exact_gw = -(w_bell * 2.0 * sig_pos / (B * nw)).view(B, 1, 1) * (onehot_w - pw_dist) * mask_w.unsqueeze(-1).float()
+        exact_gl = +(w_bell * 2.0 * sig_neg / (B * nl)).view(B, 1, 1) * (onehot_l - pl_dist) * mask_l.unsqueeze(-1).float()
 
         max_err_w = (lw32.grad - exact_gw).abs().max().item()
         max_err_l = (ll32.grad - exact_gl).abs().max().item()
