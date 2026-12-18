@@ -122,8 +122,19 @@ def _build_payload(
     env_map.update(extra_env)
 
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_map.items())
+    alias_cmd = ""
+    mount_alias = cluster_cfg.get("MountAlias")
+    mount_target = (cluster_cfg.get("DataSources") or [{}])[0].get("MountPath", "").rstrip("/")
+    if mount_alias and mount_target and mount_alias.rstrip("/") != mount_target:
+        ma = mount_alias.rstrip("/")
+        ma_parent = str(Path(ma).parent)
+        alias_cmd = (
+            f"if [ ! -e {shlex.quote(ma)} ] && [ -d {shlex.quote(mount_target)} ]; then "
+            f"mkdir -p {shlex.quote(ma_parent)} && ln -s {shlex.quote(mount_target)} {shlex.quote(ma)}; fi; "
+        )
     inner_cmd = (
         f"set -o pipefail; "
+        f"{alias_cmd}"
         f"cd {shlex.quote(repo_str)} && "
         f"mkdir -p logs outputs && "
         f"env {env_prefix} bash {shlex.quote(launcher)} 2>&1 | tee -a {shlex.quote(str(log_path))}"

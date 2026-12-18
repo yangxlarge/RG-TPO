@@ -89,7 +89,7 @@ fi
 
 echo "[Launch] Track 1 Baseline (${METHOD}) | GPUs=${NUM_GPUS} | PerDevBS=${PER_DEVICE_BS} | GA=${GRAD_ACCUM} | GlobalBS=$((NUM_GPUS * PER_DEVICE_BS * GRAD_ACCUM)) | beta=${BETA} | gamma_ratio=${GAMMA_RATIO} | alpha=${ALPHA} | lr=${LR} | sched=${LR_SCHED} | warmup_steps=${WARMUP_STEPS} | run_forever=${RUN_FOREVER} | save_steps=${SAVE_STEPS} | out=${OUTPUT_DIR}"
 
-"${ACCELERATE_BIN}" launch \
+"${PYTHON_BIN}" -m accelerate.commands.launch \
   --num_processes "${NUM_GPUS}" \
   --num_machines 1 \
   --main_process_port "${MAIN_PORT}" \
