@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Independent open-weight Reward Model evaluator (`Skywork-Reward-V2-Qwen3-8B`).
 
-Zero API cost, ~30 seconds for 500 prompts on 1 GPU, used to plot dense
+Zero API cost, ~30 seconds for 805 prompts on 1×140GB GPU, used to plot dense
 checkpoint-by-checkpoint training & long-horizon anti-collapse trajectories
-(paired Win Rate and two-sided paired t-test vs Base checkpoint).
+(paired Win Rate, Delta RM, length, repetition rate, and paired t-test vs Base).
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def main() -> None:
     p.add_argument("--generations_jsonl", type=str, required=True)
     p.add_argument("--output_dir", type=str, required=True)
     p.add_argument("--base_scores_jsonl", type=str, default="", help="Optional base scores for paired WR & t-test")
-    p.add_argument("--batch_size", type=int, default=8)
+    p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--max_length", type=int, default=4096)
     args = p.parse_args()
 
@@ -47,7 +47,7 @@ def main() -> None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForSequenceClassification.from_pretrained(
         args.rm_model_path,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         num_labels=1,
     ).to(device)
     model.eval()
@@ -84,26 +84,41 @@ def main() -> None:
         for r, s in zip(rows, scores):
             f.write(
                 json.dumps(
-                    {"id": r["id"], "rm_score": float(s), "num_tokens": r.get("num_tokens", 0)},
+                    {
+                        "id": r["id"],
+                        "rm_score": float(s),
+                        "num_tokens": int(r.get("num_tokens", 0)),
+                        "rep3_rate": float(r.get("rep3_rate", 0.0)),
+                        "hit_max_tokens": bool(r.get("hit_max_tokens", False)),
+                    },
                     ensure_ascii=False,
                 )
                 + "\n"
             )
+
+    toks = sorted(int(r.get("num_tokens", 0)) for r in rows)
+    p95_toks = toks[int(0.95 * (len(toks) - 1))] if toks else 0
+    avg_rep3 = sum(float(r.get("rep3_rate", 0.0)) for r in rows) / max(1, len(rows))
+    hit_max_pct = 100.0 * sum(1 for r in rows if r.get("hit_max_tokens")) / max(1, len(rows))
 
     summary: Dict[str, object] = {
         "rm_model_path": args.rm_model_path,
         "generations_jsonl": args.generations_jsonl,
         "num_prompts": len(scores),
         "mean_rm_score": round(sum(scores) / max(1, len(scores)), 5),
-        "avg_tokens": round(sum(r.get("num_tokens", 0) for r in rows) / max(1, len(rows)), 1),
+        "avg_tokens": round(sum(toks) / max(1, len(toks)), 1),
+        "p95_tokens": int(p95_toks),
+        "avg_rep3_rate": round(avg_rep3, 5),
+        "hit_max_tokens_pct": round(hit_max_pct, 2),
     }
 
     if args.base_scores_jsonl and Path(args.base_scores_jsonl).exists():
-        base_map = {
-            json.loads(line)["id"]: float(json.loads(line)["rm_score"])
-            for line in Path(args.base_scores_jsonl).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        }
+        base_map = {}
+        for line in Path(args.base_scores_jsonl).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            base_map[item["id"]] = float(item["rm_score"])
         diffs = [s - base_map[r["id"]] for r, s in zip(rows, scores) if r["id"] in base_map]
         wins = sum(1 for d in diffs if d > 0)
         ties = sum(1 for d in diffs if d == 0)
@@ -111,6 +126,10 @@ def main() -> None:
         summary["delta_vs_base"] = round(sum(diffs) / max(1, len(diffs)), 5)
         summary["win_rate_vs_base_pct"] = round(100.0 * (wins + 0.5 * ties) / max(1, len(diffs)), 2)
         summary["paired_t_stat"] = round(paired_t_stat(diffs), 3)
+    else:
+        summary["delta_vs_base"] = 0.0
+        summary["win_rate_vs_base_pct"] = 50.0
+        summary["paired_t_stat"] = 0.0
 
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)

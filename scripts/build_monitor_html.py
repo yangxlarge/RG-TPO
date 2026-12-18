@@ -128,6 +128,19 @@ def _load_local_payload(outputs_dir: Path, dlc_runs_dir: Path) -> Dict[str, Any]
             elif inferred_status == "Unknown" and train_points:
                 inferred_status = "Idle/Stopped"
 
+            eval_points: List[Dict[str, Any]] = []
+            eval_path = run_dir / "eval_curve.jsonl"
+            if eval_path.is_file():
+                for raw in eval_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        eval_points.append(json.loads(raw))
+                    except Exception:
+                        continue
+                eval_points.sort(key=lambda r: int(r.get("step", 0)))
+
             runs.append(
                 {
                     "name": run_dir.name,
@@ -144,6 +157,7 @@ def _load_local_payload(outputs_dir: Path, dlc_runs_dir: Path) -> Dict[str, Any]
                     "checkpoints": ckpts,
                     "train": train_points,
                     "val": val_points,
+                    "eval": eval_points,
                 }
             )
 
@@ -270,6 +284,18 @@ if outputs_dir.is_dir():
             status = "Succeeded"
         elif status in ("Unknown", "Creating", "EnvPreparing") and train_pts:
             status = "Idle/Stopped"
+        eval_pts = []
+        ep_file = run_dir / "eval_curve.jsonl"
+        if ep_file.is_file():
+            for ln in ep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    eval_pts.append(json.loads(ln))
+                except Exception:
+                    continue
+            eval_pts.sort(key=lambda r: int(r.get("step", 0)))
         runs.append({
             "name": run_dir.name,
             "method": (cfg.get("loss_type") or infer_method(run_dir.name)).lower(),
@@ -281,6 +307,7 @@ if outputs_dir.is_dir():
             "checkpoints": ckpts,
             "train": train_pts,
             "val": val_pts,
+            "eval": eval_pts,
         })
 
 runs.sort(key=lambda r: r.get("last_update_utc") or "", reverse=True)
@@ -800,6 +827,17 @@ const METHOD_LABEL = {
 
 const CHART_SECTIONS = [
   {
+    id: 'eval',
+    title: 'Real Generation Eval · 真实生成防衰退曲线 (AlpacaEval 2 × Skywork-Reward-V2)',
+    desc: '每个 ckpt 真实 vLLM 生成 + 异构开源 RM 独立打分（0 API 成本，不受平滑滑块失真）',
+    charts: [
+      { id: 'eval_wr', title: 'Skywork-RM Win Rate vs Base (%)', key: 'eval/win_rate_vs_base_pct', source: 'eval', fmt: 2, suffix: '%', refLine: 50.0, refLabel: 'Base 50%' },
+      { id: 'eval_rm', title: 'Skywork-RM Mean Score', key: 'eval/mean_rm_score', source: 'eval', fmt: 4, baselineEval: 'eval/mean_rm_score' },
+      { id: 'eval_len', title: 'Avg Response Length (Tokens)', key: 'eval/avg_tokens', source: 'eval', fmt: 1, baselineEval: 'eval/avg_tokens' },
+      { id: 'eval_rep3', title: '3-Gram Repetition Rate · 复读坍塌探针', key: 'eval/avg_rep3_rate', source: 'eval', fmt: 3, pct: true },
+    ],
+  },
+  {
     id: 'core',
     title: 'Core Alignment & Validation · 核心对齐与验证',
     desc: '损失收敛、偏好 Margin 与 500 条 Prompt-Disjoint 验证集准确率',
@@ -898,7 +936,7 @@ function fmtNum(v, chart = {}) {
   if (chart.sci) return Number(v).toExponential(2);
   if (chart.pct) return (Number(v) * 100).toFixed(2) + '%';
   const d = chart.fmt !== undefined ? chart.fmt : 4;
-  return Number(v).toFixed(d);
+  return Number(v).toFixed(d) + (chart.suffix || '');
 }
 
 function fmtTimeLocal(iso) {
@@ -950,7 +988,7 @@ function sidebarRuns() {
 }
 
 function getSeries(run, chart) {
-  const arr = chart.source === 'val' ? (run.val || []) : (run.train || []);
+  const arr = chart.source === 'val' ? (run.val || []) : (chart.source === 'eval' ? (run.eval || []) : (run.train || []));
   const pts = [];
   for (const rec of arr) {
     const y = rec[chart.key];
@@ -1215,7 +1253,7 @@ function drawChart(container, legendEl, chart, isModal = false) {
     let pts = getSeries(r, chart);
     if (isLog) pts = pts.filter((p) => p.y > 0);
     if (!pts.length) continue;
-    const smoothYs = emaSmooth(pts, state.smooth);
+    const smoothYs = chart.source === 'eval' ? pts.map((p) => p.y) : emaSmooth(pts, state.smooth);
     const fullPts = pts.map((p, i) => ({ ...p, sy: smoothYs[i] }));
     const filtered = state.zoomRange
       ? fullPts.filter((p) => p.x >= state.zoomRange[0] && p.x <= state.zoomRange[1])
@@ -1266,7 +1304,9 @@ function drawChart(container, legendEl, chart, isModal = false) {
     const py = pad.t + ph - ((yt - yMin) / (yMax - yMin)) * ph;
     if (py < pad.t - 2 || py > pad.t + ph + 2) continue;
     const rawTick = isLog ? Math.pow(10, yt) : yt;
-    const label = chart.sci || isLog ? rawTick.toExponential(1) : (chart.pct ? (rawTick * 100).toFixed(1) + '%' : Number(rawTick.toPrecision(4)));
+    const label = chart.sci || isLog
+      ? rawTick.toExponential(1)
+      : (chart.pct ? (rawTick * 100).toFixed(1) + '%' : Number(rawTick.toPrecision(4)) + (chart.suffix || ''));
     svg += `<line x1="${pad.l}" y1="${py.toFixed(1)}" x2="${W - pad.r}" y2="${py.toFixed(1)}" stroke="var(--grid-line)" stroke-width="1"/>`;
     svg += `<text x="${pad.l - 7}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-3)" font-size="10" font-family="var(--font-mono)">${label}</text>`;
   }
@@ -1278,7 +1318,14 @@ function drawChart(container, legendEl, chart, isModal = false) {
     svg += `<text x="${px.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--text-3)" font-size="10" font-family="var(--font-mono)">${label}</text>`;
   }
 
-  // Optional Step-0 baseline reference line (e.g., pbar_w LD detector)
+  // Optional reference lines (Step-0 val/eval baseline or fixed tie line)
+  if (typeof chart.refLine === 'number' && Number.isFinite(chart.refLine)) {
+    const ry = sy(chart.refLine);
+    if (ry >= pad.t && ry <= pad.t + ph) {
+      svg += `<line x1="${pad.l}" y1="${ry.toFixed(1)}" x2="${W - pad.r}" y2="${ry.toFixed(1)}" stroke="var(--text-3)" stroke-dasharray="4 4" stroke-width="1"/>`;
+      svg += `<text x="${W - pad.r - 4}" y="${(ry - 4).toFixed(1)}" text-anchor="end" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">${chart.refLabel || chart.refLine}</text>`;
+    }
+  }
   if (chart.baselineVal && seriesList.length) {
     const focusRun = seriesList.find((s) => s.run.name === state.focusedRun)?.run || seriesList[0].run;
     const v0 = focusRun.val && focusRun.val[0] && focusRun.val[0][chart.baselineVal];
@@ -1287,6 +1334,18 @@ function drawChart(container, legendEl, chart, isModal = false) {
       if (by >= pad.t && by <= pad.t + ph) {
         svg += `<line x1="${pad.l}" y1="${by.toFixed(1)}" x2="${W - pad.r}" y2="${by.toFixed(1)}" stroke="var(--text-3)" stroke-dasharray="4 4" stroke-width="1"/>`;
         svg += `<text x="${W - pad.r - 4}" y="${(by - 4).toFixed(1)}" text-anchor="end" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">Step-0 ${v0.toFixed(3)}</text>`;
+      }
+    }
+  }
+  if (chart.baselineEval && seriesList.length) {
+    const focusRun = seriesList.find((s) => s.run.name === state.focusedRun)?.run || seriesList[0].run;
+    const e0 = (focusRun.eval || []).find((e) => Number(e.step) === 0);
+    const v0 = e0 && e0[chart.baselineEval];
+    if (typeof v0 === 'number' && Number.isFinite(v0)) {
+      const by = sy(v0);
+      if (by >= pad.t && by <= pad.t + ph) {
+        svg += `<line x1="${pad.l}" y1="${by.toFixed(1)}" x2="${W - pad.r}" y2="${by.toFixed(1)}" stroke="var(--text-3)" stroke-dasharray="4 4" stroke-width="1"/>`;
+        svg += `<text x="${W - pad.r - 4}" y="${(by - 4).toFixed(1)}" text-anchor="end" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">Base ${Number(v0).toFixed(chart.fmt || 2)}</text>`;
       }
     }
   }
@@ -1622,6 +1681,8 @@ function renderTable() {
     const lastT = r.train.length ? r.train[r.train.length - 1] : {};
     const val0 = r.val.length ? r.val[0] : {};
     const lastV = r.val.length ? r.val[r.val.length - 1] : {};
+    const evalNonZero = (r.eval || []).filter((e) => Number(e.step) > 0);
+    const lastE = evalNonZero.length ? evalNonZero[evalNonZero.length - 1] : null;
     const pw0 = val0['val/telemetry/pbar_w'] ?? (r.train[0] && r.train[0]['telemetry/pbar_w']);
     const pwDelta = (pw0 !== undefined && lastT['telemetry/pbar_w'] !== undefined) ? (lastT['telemetry/pbar_w'] - pw0) : null;
     const ckHtml = (r.checkpoints || []).length
@@ -1630,13 +1691,20 @@ function renderTable() {
     const stopCmd = r.dlc && r.dlc.job_id
       ? `<button class="icon-btn mono" data-copy="python scripts/dlc_submit.py stop --name ${r.name}">copy stop</button>`
       : '—';
+    const wrHtml = lastE
+      ? `<span class="${lastE['eval/win_rate_vs_base_pct'] >= 50 ? 'delta-up' : 'delta-bad'}">${lastE['eval/win_rate_vs_base_pct'].toFixed(1)}%</span> <span style="color:var(--text-3)">(@${lastE.step})</span>`
+      : '—';
+    const rmHtml = lastE
+      ? `${lastE['eval/mean_rm_score'].toFixed(3)} <span class="${lastE['eval/delta_vs_base'] >= 0 ? 'delta-up' : 'delta-bad'}">(${lastE['eval/delta_vs_base'] >= 0 ? '+' : ''}${lastE['eval/delta_vs_base'].toFixed(2)})</span>`
+      : '—';
     return `<tr data-focus="${r.name}" style="${state.focusedRun === r.name ? 'background:var(--accent-soft)' : ''}">
       <td><span class="leg-dot" style="background:${r._color};display:inline-block;margin-right:6px"></span><b>${r.name}</b></td>
       <td><span class="badge" style="background:${r._color}24;color:${r._color}">${METHOD_LABEL[r.method] || r.method}</span></td>
       <td><span class="badge ${statusBadgeClass(r.status)}">${r.status}</span></td>
       <td class="mono">${lastT.step ?? '—'} <span style="color:var(--text-3)">(${lastT.epoch !== undefined ? Number(lastT.epoch).toFixed(2) : '—'})</span></td>
+      <td class="mono">${wrHtml}</td>
+      <td class="mono">${rmHtml}</td>
       <td class="mono">${fmtNum(lastT['loss/total'], {fmt: 4})}</td>
-      <td class="mono">${fmtNum(lastV['val/loss/total'], {fmt: 4})}</td>
       <td class="mono">${fmtNum(lastV['val/telemetry/logp_acc'], {pct: true})}</td>
       <td class="mono">${fmtNum(lastT['telemetry/pbar_w'], {fmt: 4})} ${pwDelta !== null ? `<span class="${pwDelta >= -0.03 ? 'delta-up' : 'delta-bad'}">(${pwDelta >= 0 ? '+' : ''}${pwDelta.toFixed(3)})</span>` : ''}</td>
       <td class="mono">${fmtNum(lastT['telemetry/tsallis_ent_w'], {fmt: 4})}</td>
@@ -1650,7 +1718,8 @@ function renderTable() {
   tbl.innerHTML = `
     <thead><tr>
       <th>Run</th><th>Method</th><th>Status</th><th>Step (Ep)</th>
-      <th>Loss</th><th>Val Loss</th><th>Val Acc</th><th>pbar_w (Δ)</th>
+      <th>RM WR vs Base</th><th>Skywork RM (Δ)</th>
+      <th>Loss</th><th>Val Acc</th><th>pbar_w (Δ)</th>
       <th>Tsallis Ent</th><th>GradNorm</th><th>VRAM</th><th>Checkpoints</th><th>DLC</th>
     </tr></thead>
     <tbody>${rows}</tbody>`;

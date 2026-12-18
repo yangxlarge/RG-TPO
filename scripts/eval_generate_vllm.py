@@ -2,7 +2,8 @@
 """Unified deterministic vLLM generator for AlpacaEval 2, Arena-Hard v2, and Val-500.
 
 Generates apples-to-apples completions across all checkpoints using identical
-chat templates, decoding parameters, and per-prompt seeds.
+chat templates, decoding parameters, explicit EOS/EOT stop tokens, and per-prompt seeds.
+Also computes per-completion repetition diagnostics (`rep3_rate`, `hit_max_tokens`).
 """
 
 from __future__ import annotations
@@ -49,6 +50,27 @@ def load_prompts(path: Path) -> List[Dict[str, Any]]:
     return out
 
 
+def compute_ngram_rep_rate(token_ids: List[int], n: int = 3) -> float:
+    if len(token_ids) < n + 4:
+        return 0.0
+    ngrams = [tuple(token_ids[i : i + n]) for i in range(len(token_ids) - n + 1)]
+    return round(1.0 - (len(set(ngrams)) / max(1, len(ngrams))), 5)
+
+
+def collect_stop_token_ids(tokenizer) -> List[int]:
+    ids: List[int] = []
+    if tokenizer.eos_token_id is not None:
+        if isinstance(tokenizer.eos_token_id, int):
+            ids.append(tokenizer.eos_token_id)
+        else:
+            ids.extend(int(x) for x in tokenizer.eos_token_id)
+    for tok in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>"):
+        tid = tokenizer.convert_tokens_to_ids(tok)
+        if isinstance(tid, int) and tid >= 0 and tid not in ids:
+            ids.append(tid)
+    return ids
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Deterministic vLLM completion generator")
     p.add_argument("--model_path", type=str, required=True)
@@ -65,6 +87,7 @@ def main() -> None:
 
     prompts_data = load_prompts(Path(args.prompts_file))
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, use_fast=True)
+    stop_token_ids = collect_stop_token_ids(tokenizer)
 
     formatted = []
     for item in prompts_data:
@@ -87,30 +110,49 @@ def main() -> None:
         top_p=args.top_p,
         max_tokens=args.max_tokens,
         seed=args.seed,
+        stop_token_ids=stop_token_ids or None,
     )
 
     outputs = llm.generate(formatted, sampling)
     out_path = Path(args.output_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lengths = []
+    lengths: List[int] = []
+    rep3s: List[float] = []
+    hit_max = 0
     with out_path.open("w", encoding="utf-8") as f:
         for item, req_out in zip(prompts_data, outputs):
-            text = req_out.outputs[0].text.strip()
-            n_toks = len(req_out.outputs[0].token_ids)
+            out0 = req_out.outputs[0]
+            text = out0.text.strip()
+            tids = list(out0.token_ids)
+            n_toks = len(tids)
+            rep3 = compute_ngram_rep_rate(tids, n=3)
+            truncated = (out0.finish_reason == "length") or (n_toks >= args.max_tokens)
             lengths.append(n_toks)
+            rep3s.append(rep3)
+            if truncated:
+                hit_max += 1
             rec = {
                 "id": item["id"],
                 "messages": item["messages"],
                 "response": text,
                 "num_chars": len(text),
                 "num_tokens": n_toks,
+                "rep3_rate": rep3,
+                "hit_max_tokens": bool(truncated),
+                "finish_reason": out0.finish_reason,
                 "model": args.model_path,
             }
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     avg_len = sum(lengths) / max(1, len(lengths))
-    print(f"[vLLM Gen] Wrote {len(outputs)} completions -> {out_path} (avg_tokens={avg_len:.1f})", flush=True)
+    avg_rep3 = sum(rep3s) / max(1, len(rep3s))
+    hit_pct = 100.0 * hit_max / max(1, len(lengths))
+    print(
+        f"[vLLM Gen] Wrote {len(outputs)} completions -> {out_path} "
+        f"(avg_tokens={avg_len:.1f}, rep3={avg_rep3:.4f}, hit_max={hit_pct:.2f}%)",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
