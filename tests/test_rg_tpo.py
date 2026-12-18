@@ -246,9 +246,10 @@ def test_9_chunked_lm_head_equivalence() -> None:
     with torch.no_grad():
         head2.weight.copy_(lm_head.weight)
     all_s = compute_chunked_seq_stats(h2, head2, labels, need_purity_grad=False, shift_labels=True, chunk_size=5)
+    from dataclasses import fields as dc_fields
     from rg_tpo.modeling import SequenceStats
-    sw2 = SequenceStats(*(getattr(all_s, f)[:2] for f in SequenceStats._fields))
-    sl2 = SequenceStats(*(getattr(all_s, f)[2:] for f in SequenceStats._fields))
+    sw2 = SequenceStats(*(getattr(all_s, f.name)[:2] for f in dc_fields(SequenceStats)))
+    sl2 = SequenceStats(*(getattr(all_s, f.name)[2:] for f in dc_fields(SequenceStats)))
     loss2, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw2, sl2, tau=1.0)
     loss2.backward()
 
