@@ -58,10 +58,10 @@ def parse_args() -> argparse.Namespace:
         "--loss_type",
         type=str,
         default="rg_tpo",
-        choices=["rg_tpo", "dpo", "simpo", "alphapo"],
+        choices=["rg_tpo", "rg_gpo", "dpo", "simpo", "alphapo"],
     )
-    p.add_argument("--tau", type=float, default=0.50, help="RG-TPO single dimensionless hyperparameter.")
-    p.add_argument("--eps0", type=float, default=1e-3, help="RG-TPO variance floor.")
+    p.add_argument("--tau", type=float, default=1.0, help="RG-GPO/RG-TPO single dimensionless hyperparameter.")
+    p.add_argument("--eps0", type=float, default=1e-6, help="RG-GPO gauge floor.")
     p.add_argument("--beta", type=float, default=2.5, help="DPO/SimPO/AlphaPO beta.")
     p.add_argument("--gamma_beta_ratio", type=float, default=0.55, help="SimPO/AlphaPO target margin ratio gamma/beta.")
     p.add_argument("--alpha", type=float, default=0.01, help="AlphaPO reward shape parameter.")
@@ -421,7 +421,7 @@ def main() -> None:
             scheduler = get_constant_schedule_with_warmup(optimizer, warmup_steps)
 
     telemetry_path = out_dir / "telemetry.jsonl"
-    need_purity_grad = args.loss_type == "rg_tpo"
+    need_purity_grad = False  # RG-GPO operates purely in length-normalized log-prob geometry (zero purity repulsion)
 
     global_step = 0
     accum_metrics: Dict[str, float] = {}
@@ -537,7 +537,7 @@ def main() -> None:
                             with telemetry_path.open("a", encoding="utf-8") as f:
                                 f.write(json.dumps(rec) + "\n")
                             extra = ""
-                            if args.loss_type == "rg_tpo":
+                            if args.loss_type in ("rg_tpo", "rg_gpo"):
                                 extra = (
                                     f" wp={avg_m.get('rgtpo/w_p_mean', 0):.3f}"
                                     f" sat={avg_m.get('rgtpo/sat_frac', 0):.2f}"

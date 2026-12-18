@@ -2,19 +2,26 @@
 
 Implements four strictly controlled objectives sharing the exact same per-sequence
 sufficient statistics interface so all comparisons (Original DPO, SimPO, AlphaPO,
-and RG-TPO) are 100% apples-to-apples:
+and RG-GPO / RG-TPO v2) are 100% apples-to-apples:
 
-1. RG-TPO (Ours):
-   1-parameter (tau, default 0.50), reference-free, KL-free, sigmoid-free,
-   C^infty-smooth objective derived from Tsallis-2 proper scoring geometry:
-       L_RG-TPO = 0.5 * [ c0 * tau * (1 - tanh(m_tilde / tau - 0.5)) + A_win ]
-   where:
-       pbar_i  = (1 / |y_i|) * sum_t p_theta(y_{i,t} | h_{i,t})
-       s_pair  = max(0.5 * sg(pbar_w + pbar_l), eps0)
-       m_tilde = (pbar_w - pbar_l) / s_pair   in (-2, +2)
-       c0      = cosh(0.5)^2 ~= 1.271540337...
-       eta     = 1 + tau / 4                  (interior entropy equilibrium p* ~= 1/sqrt(eta))
-       A_win   = (1 / |y_w|) * sum_t [ -log p_theta(y_{w,t}) + 0.5 * eta * (||p_t||_2^2 - 1) ]
+1. RG-GPO (Ours — 1-Parameter Self-Gauged Redescending Geometric-Probability Optimization,
+   invoked via loss_type="rg_tpo" or "rg_gpo"):
+   Zero reference model, zero KL, zero -log(sigma), single dimensionless hyperparameter tau (default 1.0):
+       q_i^2   = exp(2 * avg_logp_i)                 (squared inverse perplexity)
+       s_pair  = 0.5 * sg(q_w^2 + q_l^2)             (self-gauged Riemannian pair metric; strictly in [0.5, 1.0] after l_max shift)
+       m_tilde = (q_w^2 - q_l^2) / s_pair            == 2 * tanh(avg_logp_w - avg_logp_l) in (-2, +2)
+       u_+     = relu(tau - m_tilde)                 (compact-support margin deficit; exact 0 once Delta >= arctanh(tau/2))
+       L       = 0.5 * tau^2 * (1 - exp(-0.5 * (u_+ / tau)^2))   (one-sided Welsch redescending potential)
+
+   Exact gradient identity:
+       grad L = -u_+ * exp(-0.5 * (u_+/tau)^2) * 2 * [ (grad avg_logp_w - grad avg_logp_l)
+                                                       + tanh(Delta) * (grad avg_logp_w + grad avg_logp_l) ]
+   Properties:
+     (1) Pure log-prob token geometry (e_y - p): deterministic syntax & EOS tokens (p->1) get O(1-p)->0 perturbation.
+     (2) Exact prompt difficulty scale invariance: depends only on Delta = avg_logp_w - avg_logp_l (never penalizes hard prompts).
+     (3) Self-activated anti-Likelihood-Displacement restoring force +tanh(Delta)*(grad_w + grad_l) (up to 3:1 winner/loser ratio).
+     (4) Exact compact-support stationary manifold (u_+ == 0) at Delta >= arctanh(tau/2) (~0.549 for tau=1.0).
+     (5) Super-exponential redescending rejection of mislabeled outliers (m_tilde << 0).
 
 2. Original DPO (Rafailov et al., NeurIPS 2023):
        L_DPO = -log sigma( beta * ((sum_logp_w - ref_sum_logp_w) - (sum_logp_l - ref_sum_logp_l)) )
@@ -37,7 +44,8 @@ import torch.nn.functional as F
 
 from .modeling import SequenceStats, compute_full_logit_seq_stats
 
-RGTPO_C0: float = math.cosh(0.5) ** 2  # 1.2715403373790555
+RGTPO_C0: float = math.cosh(0.5) ** 2  # retained for backwards import compatibility
+WELSCH_PEAK_FACTOR: float = math.exp(-0.5)  # peak of x * exp(-0.5 * x^2) at x = 1
 
 
 def _alpha_reward(avg_logp: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -57,13 +65,13 @@ def unified_preference_loss_from_seq_stats(
     stats_w: SequenceStats,
     stats_l: SequenceStats,
     *,
-    # RG-TPO single hyperparameter
-    tau: float = 0.50,
-    eps0: float = 1e-3,
+    # RG-GPO / RG-TPO single hyperparameter
+    tau: float = 1.0,
+    eps0: float = 1e-6,
     # DPO / SimPO / AlphaPO hyperparameters
     beta: float = 0.01,
     gamma_beta_ratio: float = 0.55,
-    alpha: float = 0.01,
+    alpha: float = 0.25,
     # Reference log-probs (used ONLY by Original DPO)
     ref_sum_logp_w: Optional[torch.Tensor] = None,
     ref_sum_logp_l: Optional[torch.Tensor] = None,
@@ -87,7 +95,7 @@ def unified_preference_loss_from_seq_stats(
 
     # Common diagnostics across ALL methods (apples-to-apples telemetry)
     with torch.no_grad():
-        s_pair_diag = (0.5 * (pbar_w + pbar_l)).clamp(min=eps0)
+        s_pair_diag = (0.5 * (pbar_w + pbar_l)).clamp(min=1e-3)
         m_tilde_diag = (pbar_w - pbar_l) / s_pair_diag
         common_metrics: Dict[str, float] = {
             "telemetry/pbar_w": pbar_w.mean().item(),
@@ -105,42 +113,41 @@ def unified_preference_loss_from_seq_stats(
             "telemetry/shannon_ent_l": shannon_l.mean().item(),
         }
 
-    if lt == "rg_tpo":
-        if tau <= 0.0:
-            raise ValueError(f"RG-TPO requires tau > 0, got {tau}")
-        if eps0 <= 0.0:
-            raise ValueError(f"RG-TPO requires eps0 > 0, got {eps0}")
+    if lt in ("rg_tpo", "rg_gpo"):
+        if not (0.0 < tau < 2.0):
+            raise ValueError(f"RG-GPO requires 0 < tau < 2, got {tau}")
 
-        eta = 1.0 + 0.25 * tau
-        s_pair = (0.5 * (pbar_w + pbar_l)).detach().clamp(min=eps0)
-        m_tilde = (pbar_w - pbar_l) / s_pair
+        # Overflow/underflow-proof log-shifted squared inverse-perplexity gauge:
+        # s_pair is strictly bounded in [0.5, 1.0] for ALL possible log-probs!
+        l_max = torch.maximum(avg_logp_w, avg_logp_l).detach()
+        qw2 = torch.exp((2.0 * (avg_logp_w - l_max)).clamp(min=-40.0, max=0.0))
+        ql2 = torch.exp((2.0 * (avg_logp_l - l_max)).clamp(min=-40.0, max=0.0))
+        s_pair = (0.5 * (qw2 + ql2)).detach().clamp(min=max(eps0, 1e-6))
+        m_tilde = (qw2 - ql2) / s_pair  # exact value == 2 * tanh(avg_logp_w - avg_logp_l) in (-2, +2)
 
-        u = m_tilde / tau - 0.5
-        loss_pref = RGTPO_C0 * tau * (1.0 - torch.tanh(u))
-
-        # Critical Tsallis-2 Winner Manifold Anchor:
-        # (1/|y_w|) sum_t [ -log p_t(y_{w,t}) + 0.5 * eta * (||p_t||_2^2 - 1) ]
-        # Note: -avg_logp_w == mean_t(-log p_t(y_{w,t})), purity_w == mean_t(||p_t||_2^2).
-        anchor_w = -avg_logp_w + 0.5 * eta * (purity_w - 1.0)
-
-        per_pair_loss = 0.5 * (loss_pref + anchor_w)
+        # One-sided Welsch redescending potential: exact 0 gradient for m_tilde >= tau
+        u = F.relu(tau - m_tilde)
+        u_norm = u / tau
+        per_pair_loss = 0.5 * (tau * tau) * (1.0 - torch.exp(-0.5 * (u_norm * u_norm)))
         loss = per_pair_loss.mean()
 
         with torch.no_grad():
-            sech_u = 1.0 / torch.cosh(u.clamp(min=-20.0, max=20.0))
-            wp = RGTPO_C0 * (sech_u * sech_u)
+            delta = avg_logp_w - avg_logp_l
+            # Normalized bell weight in [0, 1]: equals 1.000 at tie (m_tilde == 0, u_norm == 1)
+            wp_norm = (u_norm * torch.exp(-0.5 * (u_norm * u_norm))) / WELSCH_PEAK_FACTOR
+            sig_pos = torch.sigmoid(2.0 * delta)
             metrics = {
                 "loss/total": loss.item(),
-                "loss/pref": loss_pref.mean().item(),
-                "loss/anchor_w": anchor_w.mean().item(),
-                "rgtpo/w_p_mean": wp.mean().item(),
+                "rgtpo/m_tilde": m_tilde.mean().item(),
+                "rgtpo/delta_mean": delta.mean().item(),
+                "rgtpo/w_p_mean": wp_norm.mean().item(),
                 "rgtpo/s_pair_mean": s_pair.mean().item(),
-                "rgtpo/sat_frac": (m_tilde > 1.5 * tau).float().mean().item(),
-                "rgtpo/rej_frac": (m_tilde < -0.5 * tau).float().mean().item(),
+                "rgtpo/win_weight_frac": sig_pos.mean().item(),
+                "rgtpo/sat_frac": (m_tilde >= tau).float().mean().item(),
+                "rgtpo/rej_frac": (m_tilde < -tau).float().mean().item(),
                 "rgtpo/active_bell_frac": (
-                    (m_tilde >= -0.5 * tau) & (m_tilde <= 1.5 * tau)
+                    (m_tilde >= -tau) & (m_tilde < tau)
                 ).float().mean().item(),
-                "rgtpo/eta": eta,
                 **common_metrics,
             }
         return loss, metrics
@@ -200,7 +207,7 @@ def unified_preference_loss_from_seq_stats(
             }
         return loss, metrics
 
-    raise ValueError(f"Unsupported loss_type={loss_type!r}. Expected one of: rg_tpo, dpo, simpo, alphapo.")
+    raise ValueError(f"Unsupported loss_type={loss_type!r}. Expected one of: rg_tpo, rg_gpo, dpo, simpo, alphapo.")
 
 
 def rg_tpo_loss_and_stats(
@@ -208,12 +215,12 @@ def rg_tpo_loss_and_stats(
     labels_w: torch.Tensor,
     logits_l: torch.Tensor,
     labels_l: torch.Tensor,
-    tau: float = 0.50,
-    eps0: float = 1e-3,
+    tau: float = 1.0,
+    eps0: float = 1e-6,
     shift_labels: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Standalone drop-in RG-TPO loss directly from (logits, labels)."""
-    sw = compute_full_logit_seq_stats(logits_w, labels_w, need_purity_grad=True, shift_labels=shift_labels)
+    """Standalone drop-in RG-GPO/RG-TPO loss directly from (logits, labels)."""
+    sw = compute_full_logit_seq_stats(logits_w, labels_w, need_purity_grad=False, shift_labels=shift_labels)
     sl = compute_full_logit_seq_stats(logits_l, labels_l, need_purity_grad=False, shift_labels=shift_labels)
     return unified_preference_loss_from_seq_stats("rg_tpo", sw, sl, tau=tau, eps0=eps0)
 
@@ -241,8 +248,8 @@ def simpo_loss_and_stats(
     labels_w: torch.Tensor,
     logits_l: torch.Tensor,
     labels_l: torch.Tensor,
-    beta: float = 2.5,
-    gamma_beta_ratio: float = 0.55,
+    beta: float = 10.0,
+    gamma_beta_ratio: float = 0.3,
     shift_labels: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Standalone SimPO loss directly from (logits, labels)."""
@@ -258,9 +265,9 @@ def alphapo_loss_and_stats(
     labels_w: torch.Tensor,
     logits_l: torch.Tensor,
     labels_l: torch.Tensor,
-    beta: float = 2.5,
-    gamma_beta_ratio: float = 0.55,
-    alpha: float = 0.01,
+    beta: float = 10.0,
+    gamma_beta_ratio: float = 0.3,
+    alpha: float = 0.25,
     shift_labels: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Standalone AlphaPO loss directly from (logits, labels)."""
