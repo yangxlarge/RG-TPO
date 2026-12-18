@@ -82,8 +82,8 @@ def unified_preference_loss_from_seq_stats(
     stats_w: SequenceStats,
     stats_l: SequenceStats,
     *,
-    # DB-PO / RG-TPO single hyperparameter
-    tau: float = 0.50,
+    # H-DBPO / DB-PO single hyperparameter
+    tau: float = 0.40,
     eps0: float = 1e-6,
     # DPO / SimPO / AlphaPO hyperparameters
     beta: float = 0.01,
@@ -130,37 +130,75 @@ def unified_preference_loss_from_seq_stats(
             "telemetry/shannon_ent_l": shannon_l.mean().item(),
         }
 
-    if lt in ("rg_tpo", "rg_gpo", "dbpo"):
-        # Feasibility requires alpha * tau < 1, where canonical curvature alpha = 0.5 * tau => tau < sqrt(2).
-        if not (0.0 < tau < 1.35):
-            raise ValueError(f"DB-PO requires 0 < tau < 1.35 (canonical alpha=0.5*tau), got {tau}")
+    if lt in ("rg_tpo", "hdbpo", "rg_gpo"):
+        # H-DBPO (Ours — 1-Parameter 2nd-Order-Flat Hyperbolic Dual-Bregman Preference Optimization):
+        #   M_tau(theta) = (tanh(tau * h_l) - sinh(tau * h_w)) / tau  <=  avg_logp_w - avg_logp_l = Delta
+        #   u = relu(tau - M_tau),   L = 0.5 * tau^2 * log(1 + (u / tau)^2)
+        # Feasibility requires tau^2 < 1 (0 < tau < 0.95).
+        # Key breakthrough over 1st-order exp DB-PO:
+        #   w_+/w_- = cosh(tau*h_w) * cosh^2(tau*h_l) = 1 + tau^2*(0.5*h_w^2 + h_l^2) + O(tau^4)
+        #   -> ZERO linear O(h) SFT bias in Zone 1 (w_+/w_- = 1.02 at Step 0 => full unlearning of Base habits!)
+        #   -> Steep 2nd-order/exponential firewall in Zone 2 (h_w < arsinh(1 - tau^2)/tau = 1.91 at tau=0.40!)
+        #   -> Exact Cauchy 1/u tail cancels cosh(tau*h_w) => global uniform Lipschitz bound w_+ -> tau^3!
+        if not (0.0 < tau < 0.95):
+            raise ValueError(f"H-DBPO requires 0 < tau < 0.95, got {tau}")
 
-        alpha_curv = 0.5 * tau
-        h_w = -avg_logp_w  # >= 0 (winner per-token NLL)
-        h_l = -avg_logp_l  # >= 0 (loser per-token NLL)
+        h_w = -avg_logp_w  # >= 0
+        h_l = -avg_logp_l  # >= 0
 
-        # Overflow-only clamp at +-15.0 (h = 60 nats at alpha=0.25); NEVER clamps normal training values or 0.0!
-        exp_pos_w = torch.exp((alpha_curv * h_w).clamp(max=15.0))   # e^{+alpha * h_w} = PPL_w^{+alpha} >= 1
-        exp_neg_l = torch.exp((-alpha_curv * h_l).clamp(min=-15.0))  # e^{-alpha * h_l} = PPL_l^{-alpha} in (0, 1]
+        # Overflow-only clamp at 15.0 (h_w = 37.5 nats at tau=0.40); NEVER clamps normal values or 0.0!
+        arg_w = (tau * h_w).clamp(max=15.0)
+        arg_l = (tau * h_l).clamp(max=15.0)
 
-        # Exact Dual-Bregman variational lower bound: M_alpha <= avg_logp_w - avg_logp_l = Delta
-        m_dual = (2.0 - exp_pos_w - exp_neg_l) / alpha_curv
-
-        # Exact one-sided margin deficit u = [tau - M_alpha]_+ >= 0
-        u = F.relu(tau - m_dual)
+        m_hyp = (torch.tanh(arg_l) - torch.sinh(arg_w)) / tau
+        u = F.relu(tau - m_hyp)
         z = u / tau
-
-        # One-sided Cauchy (Student-t) redescending potential: 0.5 * tau^2 * log(1 + (u/tau)^2)
-        # C^{1,1} globally smooth; exact cancellation of exp(+alpha*h_w) by 1/u tail => uniform Lipschitz bound!
         per_pair_loss = 0.5 * (tau * tau) * torch.log1p(z * z)
         loss = per_pair_loss.mean()
 
         with torch.no_grad():
             delta = avg_logp_w - avg_logp_l
-            # Normalized Cauchy weight in [0, 1]: equals 1.000 at z = u/tau == 1 (M_alpha == 0)
             wp_norm = (2.0 * z) / (1.0 + z * z)
-            wl_ratio = exp_pos_w / exp_neg_l.clamp(min=1e-12)  # exact w_+/w_- = exp(+alpha*(h_w + h_l)) >= 1
-            win_frac = wl_ratio / (1.0 + wl_ratio)             # strictly > 0.5 everywhere!
+            ch_w = torch.cosh(arg_w)
+            ch_l = torch.cosh(arg_l)
+            wl_ratio = ch_w * (ch_l * ch_l)  # exact w_+/w_- = cosh(tau*h_w) * cosh^2(tau*h_l) >= 1
+            win_frac = wl_ratio / (1.0 + wl_ratio)
+            metrics = {
+                "loss/total": loss.item(),
+                "rgtpo/m_tilde": m_hyp.mean().item(),
+                "rgtpo/delta_mean": delta.mean().item(),
+                "rgtpo/w_p_mean": wp_norm.mean().item(),
+                "rgtpo/win_loser_ratio": wl_ratio.mean().item(),
+                "rgtpo/win_weight_frac": win_frac.mean().item(),
+                "rgtpo/sat_frac": (m_hyp >= tau).float().mean().item(),
+                "rgtpo/rej_frac": (u > 2.0 * tau).float().mean().item(),
+                "rgtpo/active_bell_frac": ((u > 0.0) & (u <= 2.0 * tau)).float().mean().item(),
+                **common_metrics,
+            }
+        return loss, metrics
+
+    if lt == "dbpo":
+        # Ablation: 1st-order Exponential Dual-Bregman Preference Optimization (alpha = 0.5 * tau)
+        if not (0.0 < tau < 1.35):
+            raise ValueError(f"DB-PO requires 0 < tau < 1.35 (canonical alpha=0.5*tau), got {tau}")
+
+        alpha_curv = 0.5 * tau
+        h_w = -avg_logp_w
+        h_l = -avg_logp_l
+
+        exp_pos_w = torch.exp((alpha_curv * h_w).clamp(max=15.0))
+        exp_neg_l = torch.exp((-alpha_curv * h_l).clamp(min=-15.0))
+        m_dual = (2.0 - exp_pos_w - exp_neg_l) / alpha_curv
+        u = F.relu(tau - m_dual)
+        z = u / tau
+        per_pair_loss = 0.5 * (tau * tau) * torch.log1p(z * z)
+        loss = per_pair_loss.mean()
+
+        with torch.no_grad():
+            delta = avg_logp_w - avg_logp_l
+            wp_norm = (2.0 * z) / (1.0 + z * z)
+            wl_ratio = exp_pos_w / exp_neg_l.clamp(min=1e-12)
+            win_frac = wl_ratio / (1.0 + wl_ratio)
             metrics = {
                 "loss/total": loss.item(),
                 "rgtpo/m_tilde": m_dual.mean().item(),
@@ -230,7 +268,7 @@ def unified_preference_loss_from_seq_stats(
             }
         return loss, metrics
 
-    raise ValueError(f"Unsupported loss_type={loss_type!r}. Expected one of: rg_tpo, dbpo, rg_gpo, dpo, simpo, alphapo.")
+    raise ValueError(f"Unsupported loss_type={loss_type!r}. Expected one of: rg_tpo, hdbpo, dbpo, rg_gpo, dpo, simpo, alphapo.")
 
 
 def rg_tpo_loss_and_stats(
@@ -238,11 +276,11 @@ def rg_tpo_loss_and_stats(
     labels_w: torch.Tensor,
     logits_l: torch.Tensor,
     labels_l: torch.Tensor,
-    tau: float = 0.50,
+    tau: float = 0.40,
     eps0: float = 1e-6,
     shift_labels: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Standalone drop-in DB-PO / RG-TPO loss directly from (logits, labels)."""
+    """Standalone drop-in H-DBPO / RG-TPO loss directly from (logits, labels)."""
     sw = compute_full_logit_seq_stats(logits_w, labels_w, need_purity_grad=False, shift_labels=shift_labels)
     sl = compute_full_logit_seq_stats(logits_l, labels_l, need_purity_grad=False, shift_labels=shift_labels)
     return unified_preference_loss_from_seq_stats("rg_tpo", sw, sl, tau=tau, eps0=eps0)
