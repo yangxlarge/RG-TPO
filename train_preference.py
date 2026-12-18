@@ -75,8 +75,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--num_train_epochs", type=float, default=1.0)
     p.add_argument("--max_steps", type=int, default=-1, help="If > 0, overrides num_train_epochs.")
+    p.add_argument(
+        "--run_forever",
+        action="store_true",
+        default=False,
+        help="Run indefinitely across epochs until manually stopped (requires --lr_scheduler_type constant).",
+    )
     p.add_argument("--lr_scheduler_type", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--warmup_ratio", type=float, default=0.10)
+    p.add_argument(
+        "--warmup_steps",
+        type=int,
+        default=-1,
+        help="If >= 0, explicit warmup steps (overrides warmup_ratio). Recommended with --run_forever.",
+    )
     p.add_argument("--seed", type=int, default=42)
 
     # Efficiency & Checkpointing
@@ -86,7 +98,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--attn_implementation", type=str, default="sdpa", choices=["sdpa", "flash_attention_2", "eager"])
     p.add_argument("--logging_steps", type=int, default=5)
     p.add_argument("--eval_steps", type=int, default=100)
-    p.add_argument("--save_steps", type=int, default=100)
+    p.add_argument("--save_steps", type=int, default=200)
     p.add_argument("--save_every_epoch", action="store_true", default=True)
     p.add_argument("--num_workers", type=int, default=4)
 
@@ -386,13 +398,27 @@ def main() -> None:
         ref_model = ref_model.to(accelerator.device)
 
     steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
-    total_steps = args.max_steps if args.max_steps > 0 else int(math.ceil(steps_per_epoch * args.num_train_epochs))
-    warmup_steps = int(total_steps * args.warmup_ratio)
-
-    if args.lr_scheduler_type == "cosine":
-        scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
-    else:
+    if args.run_forever:
+        if args.lr_scheduler_type != "constant":
+            raise ValueError("--run_forever requires --lr_scheduler_type constant (cosine needs finite total_steps).")
+        total_steps = 0  # sentinel for unlimited steps (manual stop)
+        warmup_steps = (
+            args.warmup_steps
+            if args.warmup_steps >= 0
+            else int(round(steps_per_epoch * args.warmup_ratio))
+        )
         scheduler = get_constant_schedule_with_warmup(optimizer, warmup_steps)
+        accelerator.print(
+            f"[RG-TPO Trainer] Infinite run enabled (--run_forever) | steps_per_epoch={steps_per_epoch} | "
+            f"warmup_steps={warmup_steps} | lr_scheduler=constant | save_steps={args.save_steps}"
+        )
+    else:
+        total_steps = args.max_steps if args.max_steps > 0 else int(math.ceil(steps_per_epoch * args.num_train_epochs))
+        warmup_steps = args.warmup_steps if args.warmup_steps >= 0 else int(total_steps * args.warmup_ratio)
+        if args.lr_scheduler_type == "cosine":
+            scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+        else:
+            scheduler = get_constant_schedule_with_warmup(optimizer, warmup_steps)
 
     telemetry_path = out_dir / "telemetry.jsonl"
     need_purity_grad = args.loss_type == "rg_tpo"
@@ -418,8 +444,14 @@ def main() -> None:
             )
 
     model.train()
-    num_epochs_int = max(1, math.ceil(total_steps / max(1, steps_per_epoch)))
-    for epoch in range(num_epochs_int):
+    last_saved_step = -1
+    num_epochs_int = None if args.run_forever else max(1, math.ceil(total_steps / max(1, steps_per_epoch)))
+    epoch = 0
+    while num_epochs_int is None or epoch < num_epochs_int:
+        if hasattr(train_loader, "set_epoch"):
+            train_loader.set_epoch(epoch)
+        elif hasattr(getattr(train_loader, "sampler", None), "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
         for micro_step, batch in enumerate(train_loader):
             with accelerator.accumulate(model):
                 input_ids = batch["input_ids"]
@@ -476,7 +508,8 @@ def main() -> None:
                     optimizer.zero_grad(set_to_none=True)
                     global_step += 1
 
-                    if global_step % args.logging_steps == 0 or global_step == 1 or global_step == total_steps:
+                    is_final_step = (not args.run_forever) and (global_step == total_steps)
+                    if global_step % args.logging_steps == 0 or global_step == 1 or is_final_step:
                         dt = max(time.time() - t_step_start, 1e-6)
                         keys = sorted(accum_metrics.keys())
                         vec = torch.tensor(
@@ -510,8 +543,9 @@ def main() -> None:
                                     f" sat={avg_m.get('rgtpo/sat_frac', 0):.2f}"
                                     f" rej={avg_m.get('rgtpo/rej_frac', 0):.2f}"
                                 )
+                            step_tag = f"{global_step:05d}/inf" if args.run_forever else f"{global_step:04d}/{total_steps:04d}"
                             accelerator.print(
-                                f"[Step {global_step:04d}/{total_steps:04d} | ep={ep_float:.2f}] "
+                                f"[Step {step_tag} | ep={ep_float:.2f}] "
                                 f"loss={avg_m['loss/total']:.4f} m={avg_m['telemetry/m_tilde']:+.3f} "
                                 f"pw={avg_m['telemetry/pbar_w']:.3f} pl={avg_m['telemetry/pbar_l']:.3f} "
                                 f"ent_w={avg_m['telemetry/tsallis_ent_w']:.3f} ent_l={avg_m['telemetry/tsallis_ent_l']:.3f} "
@@ -535,7 +569,11 @@ def main() -> None:
                                 f"ent_l={val_m.get('val/telemetry/tsallis_ent_l', 0):.4f}"
                             )
 
-                    if args.save_steps > 0 and global_step % args.save_steps == 0 and global_step < total_steps:
+                    if (
+                        args.save_steps > 0
+                        and global_step % args.save_steps == 0
+                        and (args.run_forever or global_step < total_steps)
+                    ):
                         save_checkpoint(
                             accelerator,
                             model,
@@ -544,21 +582,28 @@ def main() -> None:
                             args,
                             global_step,
                         )
+                        last_saved_step = global_step
 
-                    if global_step >= total_steps:
+                    if (not args.run_forever) and global_step >= total_steps:
                         break
 
-        if args.save_every_epoch and global_step < total_steps:
+        if (
+            args.save_every_epoch
+            and global_step != last_saved_step
+            and (args.run_forever or global_step < total_steps)
+        ):
             save_checkpoint(
                 accelerator,
                 model,
                 tokenizer,
-                out_dir / f"checkpoint-epoch-{epoch + 1}",
+                out_dir / f"checkpoint-epoch-{epoch + 1}-step-{global_step:05d}",
                 args,
                 global_step,
             )
-        if global_step >= total_steps:
+            last_saved_step = global_step
+        if (not args.run_forever) and global_step >= total_steps:
             break
+        epoch += 1
 
     save_checkpoint(accelerator, model, tokenizer, out_dir / "final", args, global_step)
     accelerator.print(f"[RG-TPO Trainer] Finished {global_step} steps. Saved final checkpoint to {out_dir / 'final'}")

@@ -15,3 +15,7 @@ eval_results/
 checkpoints/
 wandb/
 .cache/
+
+# Machine-local cluster specs & DLC run registries (never push internal cloud IDs)
+*.local.json
+dlc_runs/

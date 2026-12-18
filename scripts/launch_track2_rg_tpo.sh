@@ -11,8 +11,8 @@ cd "${REPO_DIR}"
 PYTHON_BIN="${PYTHON_BIN:-/mnt/workspace/yangyijie/install/miniconda3/envs/trrl_vllm_swift/bin/python}"
 ACCELERATE_BIN="${ACCELERATE_BIN:-$(dirname "${PYTHON_BIN}")/accelerate}"
 
-NUM_GPUS="${NUM_GPUS:-4}"
-PER_DEVICE_BS="${PER_DEVICE_BS:-2}"
+NUM_GPUS="${NUM_GPUS:-8}"
+PER_DEVICE_BS="${PER_DEVICE_BS:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-$((128 / (NUM_GPUS * PER_DEVICE_BS)))}"
 
 MODEL_PATH="${MODEL_PATH:-${REPO_DIR}/models/llama3_8b_sft}"
@@ -21,22 +21,47 @@ VAL_JSONL="${VAL_JSONL:-${REPO_DIR}/data/processed/track2_llama3_base_ultrafeedb
 
 TAU="${TAU:-0.50}"
 LR="${LR:-8e-7}"
+RUN_FOREVER="${RUN_FOREVER:-1}"
 EPOCHS="${EPOCHS:-1.0}"
 MAX_STEPS="${MAX_STEPS:--1}"
-LR_SCHED="${LR_SCHED:-cosine}"
+if [[ "${RUN_FOREVER}" == "1" ]]; then
+  LR_SCHED="${LR_SCHED:-constant}"
+  WARMUP_STEPS="${WARMUP_STEPS:-47}"
+  EP_TAG="inf"
+else
+  LR_SCHED="${LR_SCHED:-cosine}"
+  WARMUP_STEPS="${WARMUP_STEPS:--1}"
+  EP_TAG="ep${EPOCHS}"
+fi
+
+LOGGING_STEPS="${LOGGING_STEPS:-5}"
+EVAL_STEPS="${EVAL_STEPS:-100}"
+SAVE_STEPS="${SAVE_STEPS:-200}"
 FLIP_NOISE="${FLIP_NOISE:-0.0}"
 SEED="${SEED:-42}"
+MAIN_PORT="${MAIN_PORT:-29500}"
 DS_CONFIG="${DS_CONFIG:-${REPO_DIR}/scripts/ds_zero2_bf16.json}"
-RUN_NAME="${RUN_NAME:-track2_rg_tpo_tau${TAU}_lr${LR}_ep${EPOCHS}_seed${SEED}}"
+RUN_NAME="${RUN_NAME:-track2_rg_tpo_tau${TAU}_lr${LR}_${EP_TAG}_seed${SEED}}"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_DIR}/outputs/${RUN_NAME}}"
 
+unset RANK LOCAL_RANK WORLD_SIZE MASTER_ADDR MASTER_PORT
+
+export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 
-echo "[Launch] Track 2 RG-TPO | GPUs=${NUM_GPUS} | GlobalBS=$((NUM_GPUS * PER_DEVICE_BS * GRAD_ACCUM)) | tau=${TAU} | lr=${LR} | out=${OUTPUT_DIR}"
+EXTRA_ARGS=()
+if [[ "${RUN_FOREVER}" == "1" ]]; then
+  EXTRA_ARGS+=(--run_forever)
+fi
+
+echo "[Launch] Track 2 RG-TPO | GPUs=${NUM_GPUS} | PerDevBS=${PER_DEVICE_BS} | GA=${GRAD_ACCUM} | GlobalBS=$((NUM_GPUS * PER_DEVICE_BS * GRAD_ACCUM)) | tau=${TAU} | lr=${LR} | sched=${LR_SCHED} | warmup_steps=${WARMUP_STEPS} | run_forever=${RUN_FOREVER} | save_steps=${SAVE_STEPS} | out=${OUTPUT_DIR}"
 
 "${ACCELERATE_BIN}" launch \
   --num_processes "${NUM_GPUS}" \
+  --num_machines 1 \
+  --main_process_port "${MAIN_PORT}" \
   --mixed_precision bf16 \
   --use_deepspeed \
   --deepspeed_config_file "${DS_CONFIG}" \
@@ -55,11 +80,13 @@ echo "[Launch] Track 2 RG-TPO | GPUs=${NUM_GPUS} | GlobalBS=$((NUM_GPUS * PER_DE
   --max_steps "${MAX_STEPS}" \
   --lr_scheduler_type "${LR_SCHED}" \
   --warmup_ratio 0.10 \
+  --warmup_steps "${WARMUP_STEPS}" \
   --max_length 2048 \
   --max_prompt_length 1800 \
   --lm_head_chunk_size 512 \
   --flip_noise_rate "${FLIP_NOISE}" \
-  --logging_steps 5 \
-  --eval_steps 100 \
-  --save_steps 150 \
-  --seed "${SEED}"
+  --logging_steps "${LOGGING_STEPS}" \
+  --eval_steps "${EVAL_STEPS}" \
+  --save_steps "${SAVE_STEPS}" \
+  --seed "${SEED}" \
+  "${EXTRA_ARGS[@]}"
