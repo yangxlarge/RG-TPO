@@ -19,7 +19,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import gzip
 import json
 import subprocess
 import sys
@@ -179,12 +181,26 @@ def _infer_method(run_name: str) -> str:
 
 
 REMOTE_COLLECTOR_PY = r'''
-import datetime, json, sys, time
+import datetime, gzip, json, math, sys, time
 from pathlib import Path
 
 repo = Path(sys.argv[1])
 outputs_dir = repo / "outputs"
 dlc_runs_dir = repo / "dlc_runs"
+
+def _compact_rec(rec):
+    out = {}
+    for k, v in rec.items():
+        if isinstance(v, float) and math.isfinite(v):
+            if v == 0.0:
+                out[k] = 0.0
+            elif abs(v) >= 1e-3:
+                out[k] = round(v, 5)
+            else:
+                out[k] = float(f"{v:.4g}")
+        else:
+            out[k] = v
+    return out
 
 dlc_by_name = {}
 if dlc_runs_dir.is_dir():
@@ -258,7 +274,7 @@ if outputs_dir.is_dir():
                 except Exception:
                     continue
                 if any(k.startswith("val/") for k in rec):
-                    val_pts.append(rec)
+                    val_pts.append(_compact_rec(rec))
                 else:
                     step = int(rec.get("step", 0))
                     sec = rec.get("sec_per_log")
@@ -269,7 +285,7 @@ if outputs_dir.is_dir():
                         if mk in rec:
                             rec["derived/method_margin"] = rec[mk]
                             break
-                    train_pts.append(rec)
+                    train_pts.append(_compact_rec(rec))
         ckpts = []
         for ch in sorted(run_dir.iterdir()):
             if ch.is_dir() and (ch.name.startswith("checkpoint-") or ch.name == "final"):
@@ -311,11 +327,13 @@ if outputs_dir.is_dir():
         })
 
 runs.sort(key=lambda r: r.get("last_update_utc") or "", reverse=True)
-print(json.dumps({
+raw_bytes = json.dumps({
     "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "source": f"ssh:{repo}/outputs",
     "runs": runs,
-}, ensure_ascii=False))
+}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+sys.stdout.buffer.write(b"RGTPOGZ:" + gzip.compress(raw_bytes, compresslevel=6))
+sys.stdout.buffer.flush()
 '''
 
 
@@ -325,27 +343,38 @@ def _load_ssh_payload(
     remote_python: str,
     query_dlc_api: bool = False,
 ) -> Dict[str, Any]:
+    script_b64 = base64.b64encode(REMOTE_COLLECTOR_PY.encode("utf-8")).decode("ascii")
+    qflag = "1" if query_dlc_api else "0"
+    remote_cmd = (
+        f"{remote_python} -c "
+        f"\"import base64,sys; sys.argv=['collector','{remote_repo}','{qflag}']; "
+        f"exec(base64.b64decode('{script_b64}'))\""
+    )
     cmd = [
         "ssh",
-        "-o",
-        "ConnectTimeout=6",
-        "-o",
-        "BatchMode=yes",
+        "-n",
+        "-o", "ConnectTimeout=8",
+        "-o", "BatchMode=yes",
         ssh_host,
-        f"{remote_python} - {remote_repo} {'1' if query_dlc_api else '0'}",
+        remote_cmd,
     ]
     res = subprocess.run(
         cmd,
-        input=REMOTE_COLLECTOR_PY,
-        text=True,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=20,
+        timeout=45,
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"SSH collection failed ({res.returncode}): {res.stderr.strip()}")
-    # Filter any banner lines before the JSON object
-    out = res.stdout.strip()
+        err = res.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"SSH collection failed ({res.returncode}): {err}")
+    raw = res.stdout
+    marker = b"RGTPOGZ:"
+    idx = raw.find(marker)
+    if idx >= 0:
+        data = gzip.decompress(raw[idx + len(marker):]).decode("utf-8")
+        return json.loads(data)
+    out = raw.decode("utf-8", errors="ignore").strip()
     start = out.find("{")
     if start < 0:
         raise RuntimeError(f"No JSON found in remote output: {out[:200]}")
@@ -2057,10 +2086,10 @@ def serve_dashboard(
             print(f"[monitor] refresh warning: {exc}", file=sys.stderr, flush=True)
 
     def bg_loop() -> None:
-        refresh_once()
         while not stop_evt.wait(cache_ttl):
             refresh_once()
 
+    refresh_once()
     threading.Thread(target=bg_loop, daemon=True).start()
 
     def get_payload() -> Dict[str, Any]:
