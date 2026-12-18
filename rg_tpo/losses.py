@@ -120,8 +120,8 @@ def unified_preference_loss_from_seq_stats(
         # Overflow/underflow-proof log-shifted squared inverse-perplexity gauge:
         # s_pair is strictly bounded in [0.5, 1.0] for ALL possible log-probs!
         l_max = torch.maximum(avg_logp_w, avg_logp_l).detach()
-        qw2 = torch.exp((2.0 * (avg_logp_w - l_max)).clamp(min=-40.0, max=0.0))
-        ql2 = torch.exp((2.0 * (avg_logp_l - l_max)).clamp(min=-40.0, max=0.0))
+        qw2 = torch.exp((2.0 * (avg_logp_w - l_max)).clamp(min=-40.0))
+        ql2 = torch.exp((2.0 * (avg_logp_l - l_max)).clamp(min=-40.0))
         s_pair = (0.5 * (qw2 + ql2)).detach().clamp(min=max(eps0, 1e-6))
         m_tilde = (qw2 - ql2) / s_pair  # exact value == 2 * tanh(avg_logp_w - avg_logp_l) in (-2, +2)
 
