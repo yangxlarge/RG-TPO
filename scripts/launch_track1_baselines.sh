@@ -76,6 +76,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-${REPO_DIR}/outputs/${RUN_NAME}}"
 # Prevent PAI-DLC single-node PyTorchJob injected env vars from clashing with torchrun/accelerate.
 unset RANK LOCAL_RANK WORLD_SIZE MASTER_ADDR MASTER_PORT
 
+export PATH="$(dirname "${PYTHON_BIN}"):${PATH}"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
