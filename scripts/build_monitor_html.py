@@ -511,10 +511,11 @@ input[type="range"] {
 
 /* Workspace Layout */
 .workspace {
-  display: grid; grid-template-columns: 300px 1fr;
+  display: grid; grid-template-columns: 270px minmax(0, 1fr);
+  align-items: start;
   min-height: calc(100vh - 53px);
 }
-.workspace.sidebar-collapsed { grid-template-columns: 0 1fr; }
+.workspace.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
 .workspace.sidebar-collapsed .sidebar { display: none; }
 
 /* Left Sidebar: W&B Runs Table */
@@ -525,9 +526,24 @@ input[type="range"] {
   display: flex; flex-direction: column; gap: 10px;
   overflow-y: auto; max-height: calc(100vh - 53px);
   position: sticky; top: 53px; z-index: 10;
+  min-width: 0;
 }
-@media (max-width: 1024px) {
+@media (max-width: 1100px) {
   .topbar { position: static; }
+  .workspace { grid-template-columns: 236px minmax(0, 1fr); }
+  .workspace.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
+  .sidebar {
+    position: sticky; top: 0;
+    max-height: 100vh; overflow-y: auto;
+    padding: 9px; gap: 8px;
+    border-right: 1px solid var(--border);
+  }
+  .run-card { padding: 8px; }
+  .run-name { font-size: 11px; }
+  .mini-stat-v { font-size: 11px; }
+  .main { padding: 12px 12px 32px; gap: 14px; }
+}
+@media (max-width: 560px) {
   .workspace { grid-template-columns: 1fr; }
   .sidebar {
     position: static; top: auto;
@@ -598,10 +614,11 @@ input[type="range"] {
 
 /* KPI Highlight Strip */
 .kpi-strip {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px;
 }
-@media (max-width: 1380px) { .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 780px) { .kpi-strip { grid-template-columns: repeat(1, minmax(0, 1fr)); } }
+@media (max-width: 1480px) { .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1100px) { .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 680px) { .kpi-strip { grid-template-columns: 1fr; } }
 .kpi-card {
   background: var(--card); border: 1px solid var(--border); border-radius: 12px;
   padding: 12px 14px; display: flex; flex-direction: column; gap: 6px;
