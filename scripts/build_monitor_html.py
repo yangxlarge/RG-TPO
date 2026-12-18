@@ -187,23 +187,24 @@ if dlc_runs_dir.is_dir():
         except Exception:
             pass
 
-# Try live PAI-DLC status refresh for our registered jobs (best-effort, fast)
-try:
-    sys.path.insert(0, str(repo))
-    from scripts.dlc_submit import dlc_api_call
-    for name, rec in dlc_by_name.items():
-        jid = rec.get("job_id")
-        if not jid:
-            continue
-        try:
-            det = dlc_api_call("GET", f"/api/v1/jobs/{jid}")
-            rec["dlc_status"] = det.get("Status")
-            rec["dlc_reason"] = det.get("ReasonCode")
-            rec["gmt_running"] = det.get("GmtRunningTime")
-        except Exception:
-            pass
-except Exception:
-    pass
+# Optional live PAI-DLC status refresh (only when argv[2] == "1")
+if len(sys.argv) > 2 and sys.argv[2] == "1":
+    try:
+        sys.path.insert(0, str(repo))
+        from scripts.dlc_submit import dlc_api_call
+        for name, rec in dlc_by_name.items():
+            jid = rec.get("job_id")
+            if not jid or rec.get("dlc_status") in ("Succeeded", "Failed", "Stopped"):
+                continue
+            try:
+                det = dlc_api_call("GET", f"/api/v1/jobs/{jid}")
+                rec["dlc_status"] = det.get("Status")
+                rec["dlc_reason"] = det.get("ReasonCode")
+                rec["gmt_running"] = det.get("GmtRunningTime")
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 def infer_method(n):
     low = n.lower()
@@ -263,13 +264,12 @@ if outputs_dir.is_dir():
         dlc = dlc_by_name.get(run_dir.name, {})
         now = time.time()
         status = dlc.get("dlc_status") or "Unknown"
-        if status == "Unknown":
-            if last_mtime > 0 and (now - last_mtime) < 180:
-                status = "Running"
-            elif (run_dir / "final").is_dir():
-                status = "Succeeded"
-            elif train_pts:
-                status = "Idle/Stopped"
+        if last_mtime > 0 and (now - last_mtime) < 180:
+            status = "Running"
+        elif (run_dir / "final").is_dir():
+            status = "Succeeded"
+        elif status in ("Unknown", "Creating", "EnvPreparing") and train_pts:
+            status = "Idle/Stopped"
         runs.append({
             "name": run_dir.name,
             "method": (cfg.get("loss_type") or infer_method(run_dir.name)).lower(),
@@ -292,7 +292,12 @@ print(json.dumps({
 '''
 
 
-def _load_ssh_payload(ssh_host: str, remote_repo: str, remote_python: str) -> Dict[str, Any]:
+def _load_ssh_payload(
+    ssh_host: str,
+    remote_repo: str,
+    remote_python: str,
+    query_dlc_api: bool = False,
+) -> Dict[str, Any]:
     cmd = [
         "ssh",
         "-o",
@@ -300,14 +305,14 @@ def _load_ssh_payload(ssh_host: str, remote_repo: str, remote_python: str) -> Di
         "-o",
         "BatchMode=yes",
         ssh_host,
-        f"{remote_python} - {remote_repo}",
+        f"{remote_python} - {remote_repo} {'1' if query_dlc_api else '0'}",
     ]
     res = subprocess.run(
         cmd,
         input=REMOTE_COLLECTOR_PY,
         text=True,
         capture_output=True,
-        timeout=25,
+        timeout=20,
         check=False,
     )
     if res.returncode != 0:
@@ -1874,20 +1879,35 @@ def serve_dashboard(
     *,
     host: str,
     port: int,
-    cache_ttl: float = 5.0,
+    cache_ttl: float = 12.0,
 ) -> None:
-    cache: Dict[str, Any] = {"ts": 0.0, "payload": loader_fn()}
+    cache: Dict[str, Any] = {
+        "payload": {
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "source": "initializing",
+            "runs": [],
+        }
+    }
     lock = threading.Lock()
+    stop_evt = threading.Event()
+
+    def refresh_once() -> None:
+        try:
+            fresh = loader_fn()
+            with lock:
+                cache["payload"] = fresh
+        except Exception as exc:
+            print(f"[monitor] refresh warning: {exc}", file=sys.stderr, flush=True)
+
+    def bg_loop() -> None:
+        refresh_once()
+        while not stop_evt.wait(cache_ttl):
+            refresh_once()
+
+    threading.Thread(target=bg_loop, daemon=True).start()
 
     def get_payload() -> Dict[str, Any]:
         with lock:
-            now = time.time()
-            if now - cache["ts"] >= cache_ttl:
-                try:
-                    cache["payload"] = loader_fn()
-                    cache["ts"] = now
-                except Exception as exc:
-                    print(f"[monitor] refresh warning: {exc}", file=sys.stderr)
             return cache["payload"]
 
     class Handler(BaseHTTPRequestHandler):
@@ -1915,12 +1935,16 @@ def serve_dashboard(
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 
-    srv = ThreadingHTTPServer((host, port), Handler)
-    print(f"[RG-TPO Monitor] Live W&B-style dashboard listening at http://{host}:{port}")
+    class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = ReuseThreadingHTTPServer((host, port), Handler)
+    print(f"[RG-TPO Monitor] Live W&B-style dashboard listening at http://{host}:{srv.server_port}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\n[RG-TPO Monitor] Shutting down.")
+        stop_evt.set()
+        print("\n[RG-TPO Monitor] Shutting down.", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1938,12 +1962,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--remote-python",
         type=str,
-        default="/mnt/workspace/yangyijie/install/miniconda3/envs/trrl_vllm_swift/bin/python",
-        help="Remote python executable when --ssh-host is set",
+        default="python3",
+        help="Remote python executable when --ssh-host is set (fast local stdlib python3 by default)",
+    )
+    p.add_argument(
+        "--query-dlc-api",
+        action="store_true",
+        default=False,
+        help="Also query PAI-DLC API on each refresh (slower; requires remote python with aliyunsdkcore)",
     )
     p.add_argument("--serve", action="store_true", help="Serve live auto-refreshing dashboard over HTTP")
     p.add_argument("--host", type=str, default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--port", type=int, default=8899)
     return p.parse_args()
 
 
@@ -1952,7 +1982,12 @@ def main() -> None:
 
     def load_data() -> Dict[str, Any]:
         if args.ssh_host:
-            return _load_ssh_payload(args.ssh_host, args.remote_repo, args.remote_python)
+            return _load_ssh_payload(
+                args.ssh_host,
+                args.remote_repo,
+                args.remote_python,
+                query_dlc_api=args.query_dlc_api,
+            )
         return _load_local_payload(args.outputs, args.dlc_runs)
 
     if args.serve:
