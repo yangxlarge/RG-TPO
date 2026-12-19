@@ -58,9 +58,9 @@ def parse_args() -> argparse.Namespace:
         "--loss_type",
         type=str,
         default="rg_tpo",
-        choices=["rg_tpo", "eppo", "tfpo", "aeppo", "hdbpo", "dbpo", "rg_gpo", "dpo", "simpo", "alphapo"],
+        choices=["rg_tpo", "mupo", "eppo", "tfpo", "aeppo", "hdbpo", "dbpo", "rg_gpo", "dpo", "simpo", "alphapo"],
     )
-    p.add_argument("--tau", type=float, default=0.70, help="EP-PO / RG-TPO single hyperparameter.")
+    p.add_argument("--tau", type=float, default=0.05, help="mu-PO (alpha) / RG-TPO single hyperparameter.")
     p.add_argument("--eps0", type=float, default=1e-6, help="RG-GPO gauge floor.")
     p.add_argument("--beta", type=float, default=2.5, help="DPO/SimPO/AlphaPO beta.")
     p.add_argument("--gamma_beta_ratio", type=float, default=0.55, help="SimPO/AlphaPO target margin ratio gamma/beta.")
@@ -120,6 +120,7 @@ class PreferenceModelWrapper(nn.Module):
         *,
         need_purity_grad: bool = True,
         chunk_size: int = 512,
+        mulaw_alpha: float = 0.05,
     ) -> SequenceStats:
         outputs = self.causal_lm.model(
             input_ids=input_ids,
@@ -134,6 +135,7 @@ class PreferenceModelWrapper(nn.Module):
             need_purity_grad=need_purity_grad,
             shift_labels=True,
             chunk_size=chunk_size,
+            mulaw_alpha=mulaw_alpha,
         )
 
 
@@ -146,6 +148,7 @@ def forward_pair_stats(
     need_purity_grad: bool,
     chunk_size: int,
     use_checkpoint: bool,
+    mulaw_alpha: float = 0.05,
 ) -> tuple[SequenceStats, SequenceStats]:
     """Run 1x batched forward pass over [winners; losers] through wrapped engine."""
     del use_checkpoint
@@ -156,6 +159,7 @@ def forward_pair_stats(
         labels,
         need_purity_grad=need_purity_grad,
         chunk_size=chunk_size,
+        mulaw_alpha=mulaw_alpha,
     )
     stats_w = SequenceStats(
         pbar=all_stats.pbar[:bsz],
@@ -164,6 +168,7 @@ def forward_pair_stats(
         avg_purity=all_stats.avg_purity[:bsz],
         avg_shannon_ent=all_stats.avg_shannon_ent[:bsz],
         num_tokens=all_stats.num_tokens[:bsz],
+        avg_mulaw=all_stats.avg_mulaw[:bsz] if all_stats.avg_mulaw is not None else None,
     )
     stats_l = SequenceStats(
         pbar=all_stats.pbar[bsz:],
@@ -172,6 +177,7 @@ def forward_pair_stats(
         avg_purity=all_stats.avg_purity[bsz:],
         avg_shannon_ent=all_stats.avg_shannon_ent[bsz:],
         num_tokens=all_stats.num_tokens[bsz:],
+        avg_mulaw=all_stats.avg_mulaw[bsz:] if all_stats.avg_mulaw is not None else None,
     )
     return stats_w, stats_l
 
@@ -188,6 +194,7 @@ def evaluate_validation(
     acc_metrics: Dict[str, float] = {}
     n_batches = 0
 
+    mulaw_alpha = args.tau if args.loss_type in ("rg_tpo", "mupo") else 0.05
     for batch in val_loader:
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
@@ -201,6 +208,7 @@ def evaluate_validation(
             need_purity_grad=False,
             chunk_size=args.lm_head_chunk_size,
             use_checkpoint=False,
+            mulaw_alpha=mulaw_alpha,
         )
         ref_w = ref_l = None
         if ref_model is not None:
@@ -458,6 +466,7 @@ def main() -> None:
                 attention_mask = batch["attention_mask"]
                 labels = batch["labels"]
 
+                mulaw_alpha = args.tau if args.loss_type in ("rg_tpo", "mupo") else 0.05
                 stats_w, stats_l = forward_pair_stats(
                     model,
                     input_ids,
@@ -466,6 +475,7 @@ def main() -> None:
                     need_purity_grad=need_purity_grad,
                     chunk_size=args.lm_head_chunk_size,
                     use_checkpoint=args.gradient_checkpointing,
+                    mulaw_alpha=mulaw_alpha,
                 )
 
                 ref_w = ref_l = None
@@ -537,7 +547,15 @@ def main() -> None:
                             with telemetry_path.open("a", encoding="utf-8") as f:
                                 f.write(json.dumps(rec) + "\n")
                             extra = ""
-                            if args.loss_type in ("rg_tpo", "eppo", "tfpo", "aeppo", "hdbpo", "rg_gpo", "dbpo"):
+                            if args.loss_type in ("rg_tpo", "mupo"):
+                                extra = (
+                                    f" dmu={avg_m.get('rgtpo/delta_mulaw', 0):+.3f}"
+                                    f" muw={avg_m.get('rgtpo/mulaw_w', 0):.3f}"
+                                    f" wp={avg_m.get('rgtpo/w_p_mean', 0):.3f}"
+                                    f" w/l={avg_m.get('rgtpo/win_loser_ratio', 0):.2f}"
+                                    f" sat={avg_m.get('rgtpo/sat_frac', 0):.2f}"
+                                )
+                            elif args.loss_type in ("eppo", "tfpo", "aeppo", "hdbpo", "rg_gpo", "dbpo"):
                                 extra = (
                                     f" wp={avg_m.get('rgtpo/w_p_mean', 0):.3f}"
                                     f" w/l={avg_m.get('rgtpo/win_loser_ratio', 0):.2f}"

@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""Comprehensive mathematical unit test suite for EP-PO (v7, default rg_tpo),
-TF-PO (v6 ablation), AEP-PO (v5 ablation), H-DBPO (v4 ablation), DB-PO (v3 ablation),
+"""Comprehensive mathematical unit test suite for mu-PO (v8, default rg_tpo / mupo),
+ablations (EP-PO v7, TF-PO v6, AEP-PO v5, H-DBPO v4, DB-PO v3),
 and baselines (DPO / SimPO / AlphaPO).
 
 Verifies every theorem to machine precision (<2 seconds):
-  1. Exact Analytical Logit Gradients across ALL 3 margin branches
-     (Delta >= tau restoring well, 0 <= Delta < tau ramp, Delta < 0 Cauchy) & AEP wall ON/OFF (< 1e-6)
-  2. Global C^{1,1} Continuity at BOTH junctions Delta = 0 (w=+1.0) & Delta = tau (w=0.0)
-  3. Global Uniform Lipschitz Bound: -0.5 < w_- <= 1.0 and -0.5 < w_+ < 2.0 up to h = 50
-  4. Unique Interior Restoring Equilibrium at Delta* = tau (2:1 bounded spring):
-     w(0)==1.0, w(-0.2)>=0.90, w(tau/2)==0.50, w(tau)==0.0, w(2*tau)==-0.3536, w(+100)->-0.50
-  5. Redescending Outlier Rejection on Label Flips: >= 9x at Delta=-2.0, >= 19x at Delta=-3.0
-  6. Three-Regime Zone-3-Only Anti-LD Firewall (aep_thresh = 2*tau):
-     Zone 1 Base (wall==0, w_+/w_-==1.000), Zone 2 Peak (hw=1.0, wall==0, ZERO SFT back-pull!),
-     Zone 3 LD (hw=5.32, wall==1, w_aep > 0.96, net w_+ > 0 pulling hw straight back down!)
-  7. Bounded Shannon AEP Prompt-Difficulty Self-Calibration + H=10 Inflation Guard
-  8. Global Winner-over-Loser Dominance Difference: w_+ - w_- = w_aep >= 0 EVERYWHERE!
-  9. Zero Syntax / EOS Repulsion at p = 0.99 even with wall==1.0 (> 50x semantic-to-EOS protection)
- 10. Exact Equivalence between Chunked LM-Head path and Full-Logit path (< 1e-5)
- 11. Ablations (tfpo v6, aeppo v5, hdbpo v4, dbpo v3) remain exact and finite
- 12. Baseline exactness: AlphaPO(alpha=0) == SimPO bit-for-bit, DPO finite
+  1. Exact Analytical Token-Level & Sequence-Level Logit Gradients (< 1e-6) across
+     positive, negative, and near-zero Delta_alpha, plus exact 0 grad on -100 masks.
+  2. Exact mu-Law Companding Boundaries & Extreme Logit Stability:
+     s_alpha(0)=0, s_alpha(1)=1, Delta_alpha in [-1, 1], ZERO NaN at logits = +/-50.
+  3. Global Uniform L1 Lipschitz Bound on the entire probability simplex:
+     ||grad_{z_t} s_alpha(p_t)||_1 <= 2 * (sqrt(1+alpha) - sqrt(alpha))^2 / log(1 + 1/alpha).
+  4. Dead-Loser Singularity Elimination & Semantic Fork Peak:
+     exact peak at p* = sqrt(alpha*(1+alpha)) - alpha = 0.1791; >=32x brake at p=0.001
+     and >=300x brake at p=0.0001 (vs log p which amplifies dead losers!).
+  5. Zero Syntax / EOS Repulsion at p = 0.99:
+     strictly positive O(1-p) gradient & >=60x protection vs fork token p*.
+  6. Intrinsic Token-Level Anti-LD Winner Dominance (Zero Additive SFT Term!):
+     p_w == p_l => exact 1.000x (zero Base-locking); LD (0.15 vs 0.01) => >=4.4x winner dominance.
+  7. Strictly Monotone & Zero-Centered Redescending Outer Weight:
+     w_seq(Delta) = (1 + Delta^2/alpha)^(-3/2) > 0 everywhere (NEVER reverses y_l sign!),
+     peaks at 1.000 at Delta=0, >=35x suppression at +/-0.70, >=90x at +/-1.0.
+  8. Exact Equivalence between Chunked LM-Head path and Full-Logit path (< 1e-5)
+     across multiple alpha values (0.05 and 0.10).
+  9. End-to-End PreferenceModelWrapper + forward_pair_stats smoke test (mulaw_alpha wiring).
+ 10. All ablations (eppo v7, tfpo v6, aeppo v5, hdbpo v4, dbpo v3) remain exact and finite.
+ 11. Baseline exactness: AlphaPO(alpha=0) == SimPO bit-for-bit, DPO finite.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import math
 import sys
 from dataclasses import fields as dc_fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -45,20 +51,22 @@ from rg_tpo.losses import (
     unified_preference_loss_from_seq_stats,
 )
 from rg_tpo.modeling import SequenceStats, compute_chunked_seq_stats, compute_full_logit_seq_stats
+from train_preference import PreferenceModelWrapper, forward_pair_stats
 
 
-def _seq_stats(lp: torch.Tensor, H: float = 0.44) -> SequenceStats:
-    h_t = torch.full_like(lp.detach(), float(H))
-    z = torch.zeros_like(lp.detach())
-    return SequenceStats(torch.exp(lp.detach()), lp, lp.detach(), z, h_t, torch.ones_like(lp.detach()))
+def _seq_stats_mulaw(mu: torch.Tensor, pbar: float = 0.5, lp: float = -0.5) -> SequenceStats:
+    p_t = torch.full_like(mu.detach(), float(pbar))
+    lp_t = torch.full_like(mu.detach(), float(lp))
+    z = torch.zeros_like(mu.detach())
+    return SequenceStats(p_t, lp_t, lp_t, z, z, torch.ones_like(mu.detach()), avg_mulaw=mu)
 
 
 def test_1_exact_analytical_logit_gradients() -> None:
-    """Autograd logit gradients match closed-form EP-PO formula (< 1e-6) across all 3 branches & AEP ON/OFF."""
+    """Autograd logit gradients match closed-form mu-PO formula (< 1e-6) across +/0/- Delta_alpha."""
     torch.manual_seed(7)
-    V = 12
-    lw32 = torch.randn(3, 6, V, dtype=torch.float32) * 0.4
-    ll32 = torch.randn(3, 5, V, dtype=torch.float32) * 0.4
+    V = 16
+    lw32 = torch.randn(3, 6, V, dtype=torch.float32) * 0.6
+    ll32 = torch.randn(3, 5, V, dtype=torch.float32) * 0.6
     yw = torch.tensor([
         [-100, -100, 1, 3, 5, 2],
         [-100, 0, 2, 4, 6, -100],
@@ -69,345 +77,375 @@ def test_1_exact_analytical_logit_gradients() -> None:
         [-100, -100, 3, 5, 7],
         [-100, -100, 0, 1, 2],
     ])
-    # Pair 0: Delta >= tau (restoring well active, w_pref < 0!), wall OFF
+    # Pair 0: clearly positive Delta_alpha > 0.3
     for t, tok in enumerate([1, 3, 5, 2], start=2):
-        lw32[0, t, tok] += 4.5
-    # Pair 1: 0 <= Delta < tau (Tsallis-2 ramp, w_pref in (0, 1)), wall ON (push hw high via uniform-ish logits)
-    lw32[1] *= 0.2
-    ll32[1] *= 0.2
-    for t, tok in enumerate([0, 2, 4, 6], start=1):
-        lw32[1, t, tok] -= 0.4  # hw ~ 2.9 => xi ~ 1.9 > 2*tau=1.4 => wall ON!
-    for t, tok in enumerate([3, 5, 7], start=2):
-        ll32[1, t, tok] -= 0.7  # hl ~ 3.2 => 0 < Delta ~ 0.3 < tau!
-    # Pair 2: Delta < 0 (Cauchy branch, w_pref in (0, 1)), wall ON
-    lw32[2] *= 0.2
-    for t, tok in enumerate([1, 2, 3, 4], start=1):
-        lw32[2, t, tok] -= 0.6  # hw ~ 3.1 => wall ON
+        lw32[0, t, tok] += 3.5
+    # Pair 1: near-zero Delta_alpha ~ 0
+    # Pair 2: clearly negative Delta_alpha < -0.3
     for t, tok in enumerate([0, 1, 2], start=2):
-        ll32[2, t, tok] += 2.5  # hl ~ 0.8 => Delta < 0
+        ll32[2, t, tok] += 3.5
 
     lw32 = lw32.requires_grad_(True)
     ll32 = ll32.requires_grad_(True)
 
-    tau = 0.70
-    loss, m = rg_tpo_loss_and_stats(lw32, yw, ll32, yl, tau=tau)
+    alpha = 0.05
+    loss, m = rg_tpo_loss_and_stats(lw32, yw, ll32, yl, tau=alpha)
     loss.backward()
 
+    # Exact zero grad on masked -100 tokens
     assert lw32.grad[0, 0].abs().max().item() == 0.0
     assert lw32.grad[1, 5].abs().max().item() == 0.0
     assert ll32.grad[0, 0].abs().max().item() == 0.0
+    assert m["loss/aep"] == 0.0
 
     with torch.no_grad():
-        lp_w = F.log_softmax(lw32, dim=-1)
-        lp_l = F.log_softmax(ll32, dim=-1)
-        pw_dist = lp_w.exp()
-        pl_dist = lp_l.exp()
+        pw_dist = F.softmax(lw32, dim=-1)
+        pl_dist = F.softmax(ll32, dim=-1)
         mask_w = yw != -100
         mask_l = yl != -100
         nw = mask_w.sum(dim=-1).float()
         nl = mask_l.sum(dim=-1).float()
 
-        avg_lw = (lp_w.gather(-1, yw.clamp(min=0).unsqueeze(-1)).squeeze(-1) * mask_w).sum(-1) / nw
-        avg_ll = (lp_l.gather(-1, yl.clamp(min=0).unsqueeze(-1)).squeeze(-1) * mask_l).sum(-1) / nl
-        H_w = (-(pw_dist * lp_w).sum(-1) * mask_w).sum(-1) / nw
+        pw_tok = pw_dist.gather(-1, yw.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        pl_tok = pl_dist.gather(-1, yl.clamp(min=0).unsqueeze(-1)).squeeze(-1)
 
-        hw = -avg_lw
-        delta = avg_lw - avg_ll
-        assert delta[0].item() > tau + 0.5, f"Pair 0 expected Delta > tau, got {delta[0].item()}"
-        assert 0.0 < delta[1].item() < tau, f"Pair 1 expected 0 < Delta < tau, got {delta[1].item()}"
-        assert delta[2].item() < -0.5, f"Pair 2 expected Delta < 0, got {delta[2].item()}"
-        xi = hw - torch.tanh(H_w)
-        assert xi[0].item() < 2.0 * tau and xi[1].item() > 2.0 * tau and xi[2].item() > 2.0 * tau
+        inv_norm = 1.0 / math.log1p(1.0 / alpha)
+        sw_tok = torch.log1p(pw_tok / alpha) * inv_norm
+        sl_tok = torch.log1p(pl_tok / alpha) * inv_norm
+        mu_w = (sw_tok * mask_w).sum(-1) / nw
+        mu_l = (sl_tok * mask_l).sum(-1) / nl
+        delta_mu = mu_w - mu_l
 
-        u_r = (delta - tau).clamp(min=0.0) / tau
-        w_mid = (1.0 - delta / tau).clamp(min=0.0, max=1.0)
-        w_right = -0.5 * u_r * torch.rsqrt(1.0 + u_r * u_r)
-        w_neg = 1.0 / (1.0 + (delta / tau) ** 2)
-        w_pref = torch.where(delta < 0.0, w_neg, torch.where(delta < tau, w_mid, w_right))
-        assert w_pref[0].item() < -0.30, f"Pair 0 restoring spring must be negative: {w_pref[0].item()}"
+        assert delta_mu[0].item() > 0.30, f"Pair 0 expected Delta_alpha > 0.30, got {delta_mu[0].item()}"
+        assert abs(delta_mu[1].item()) < 0.25, f"Pair 1 expected near-zero Delta_alpha, got {delta_mu[1].item()}"
+        assert delta_mu[2].item() < -0.30, f"Pair 2 expected Delta_alpha < -0.30, got {delta_mu[2].item()}"
 
-        g = F.relu(xi - 2.0 * tau) / tau
-        w_aep = g / torch.sqrt(1.0 + g * g)
-        wp = w_pref + w_aep
-        wm = w_pref
-
+        w_seq = (1.0 + (delta_mu * delta_mu) / alpha).pow(-1.5)
         B = lw32.shape[0]
         onehot_w = F.one_hot(yw.clamp(min=0), num_classes=V).float()
         onehot_l = F.one_hot(yl.clamp(min=0), num_classes=V).float()
-        exact_gw = -(wp / (B * nw)).view(B, 1, 1) * (onehot_w - pw_dist) * mask_w.unsqueeze(-1).float()
-        exact_gl = +(wm / (B * nl)).view(B, 1, 1) * (onehot_l - pl_dist) * mask_l.unsqueeze(-1).float()
+
+        gate_w = (pw_tok / (pw_tok + alpha)) * inv_norm
+        gate_l = (pl_tok / (pl_tok + alpha)) * inv_norm
+        exact_gw = (
+            -(w_seq / (B * nw)).view(B, 1, 1)
+            * gate_w.unsqueeze(-1)
+            * (onehot_w - pw_dist)
+            * mask_w.unsqueeze(-1).float()
+        )
+        exact_gl = (
+            +(w_seq / (B * nl)).view(B, 1, 1)
+            * gate_l.unsqueeze(-1)
+            * (onehot_l - pl_dist)
+            * mask_l.unsqueeze(-1).float()
+        )
 
         err_w = (lw32.grad - exact_gw).abs().max().item()
         err_l = (ll32.grad - exact_gl).abs().max().item()
         assert err_w < 1e-6 and err_l < 1e-6, f"Grad mismatch: err_w={err_w}, err_l={err_l}"
     print(
-        f"[PASS] Test 1: Exact analytical EP-PO logit gradients across all 3 branches & AEP ON/OFF "
+        f"[PASS] Test 1: Exact analytical mu-PO logit gradients across +/0/- Delta_alpha "
         f"(err_w={err_w:.2e}, err_l={err_l:.2e})"
     )
 
 
-def test_2_c11_continuity_at_both_junctions() -> None:
-    """Loss value and first derivative w_pref(Delta) are C^{1,1} continuous at Delta=0 (w=1) and Delta=tau (w=0)."""
-    tau = 0.70
-    eps = 1e-5
+def test_2_mulaw_boundaries_and_extreme_logits() -> None:
+    """s_alpha(0)=0, s_alpha(1)=1, Delta_alpha in [-1, 1], and ZERO NaN/Inf at logits = +/-50."""
+    alpha = 0.05
+    V = 8
+    y = torch.zeros(2, 4, dtype=torch.long)
 
-    def eval_pair(d: float) -> tuple[float, float, float]:
-        lw = torch.tensor([-0.30], requires_grad=True)
-        ll = torch.tensor([-(0.30 + d)], requires_grad=True)
-        loss, _ = unified_preference_loss_from_seq_stats(
-            "eppo", _seq_stats(lw, 0.44), _seq_stats(ll, 0.44), tau=tau
-        )
-        loss.backward()
-        return loss.item(), -lw.grad.item(), ll.grad.item()
-
-    # Junction 1: Delta = 0
-    l_neg, _, wm_neg = eval_pair(-eps)
-    l_0, wp_0, wm_0 = eval_pair(0.0)
-    l_pos, _, wm_pos = eval_pair(+eps)
-    assert abs(l_neg - l_0) < 1e-4 and abs(l_pos - l_0) < 1e-4
-    assert abs(wp_0 - 1.0) < 1e-6 and abs(wm_0 - 1.0) < 1e-6
-    assert abs(wm_neg - 1.0) < 1e-4 and abs(wm_pos - 1.0) < 1e-4
-
-    # Junction 2: Delta = tau
-    lt_neg, _, wmt_neg = eval_pair(tau - eps)
-    lt_0, wpt_0, wmt_0 = eval_pair(tau)
-    lt_pos, _, wmt_pos = eval_pair(tau + eps)
-    assert abs(lt_0) < 1e-10 and abs(lt_neg) < 1e-8 and abs(lt_pos) < 1e-8
-    assert abs(wpt_0) < 1e-6 and abs(wmt_0) < 1e-6
-    assert abs(wmt_neg) < 1e-4 and abs(wmt_pos) < 1e-4
-    assert wmt_neg > 0.0 and wmt_pos < 0.0  # Restoring sign flip right across Delta = tau!
-    print("[PASS] Test 2: Global C^{1,1} continuity verified at Delta=0 (w=+1.0) and Delta=tau (w=0.0, sign flip)")
-
-
-def test_3_global_uniform_lipschitz_bound() -> None:
-    """-0.5 < w_- <= 1.0 and -0.5 < w_+ < 2.0 over the ENTIRE half-plane [0, inf)^2 (zero NaN/explosion)."""
-    tau = 0.70
-    for hw_v in [0.05, 0.30, 1.25, 5.0, 20.0, 50.0]:
-        for hl_v in [0.05, 0.30, 1.80, 5.0, 20.0, 50.0]:
-            lw = torch.tensor([-hw_v], requires_grad=True)
-            ll = torch.tensor([-hl_v], requires_grad=True)
-            loss, _ = unified_preference_loss_from_seq_stats(
-                "rg_tpo", _seq_stats(lw, 0.44), _seq_stats(ll, 0.44), tau=tau
-            )
-            loss.backward()
-            wp = -lw.grad.item()
-            wm = ll.grad.item()
-            assert math.isfinite(loss.item()) and math.isfinite(wp) and math.isfinite(wm)
-            assert -0.5 - 1e-6 <= wm <= 1.0 + 1e-6, f"w_- out of (-0.5, 1]: {wm}"
-            assert -0.5 - 1e-6 <= wp < 2.0, f"w_+ out of (-0.5, 2): wp={wp}, wm={wm}"
-    print("[PASS] Test 3: Global uniform Lipschitz bound -0.5 < w_- <= 1 and -0.5 < w_+ < 2 up to h=50")
-
-
-def test_4_unique_restoring_equilibrium_well() -> None:
-    """Unique interior equilibrium at Delta*=tau with 2:1 bounded restoring spring in (-0.5, 0]."""
-    tau = 0.70
-
-    def w_at(delta: float) -> float:
-        lw = torch.tensor([-0.30], requires_grad=True)
-        ll = torch.tensor([-(0.30 + delta)], requires_grad=True)
-        loss, _ = unified_preference_loss_from_seq_stats(
-            "rg_tpo", _seq_stats(lw, 0.44), _seq_stats(ll, 0.44), tau=tau
-        )
-        loss.backward()
-        return ll.grad.item()
-
-    w_tie = w_at(0.0)
-    w_hard = w_at(-0.20)
-    w_mid = w_at(0.5 * tau)
-    w_eq = w_at(tau)
-    w_2tau = w_at(2.0 * tau)
-    w_huge = w_at(100.0)
-
-    assert abs(w_tie - 1.0) < 1e-6
-    assert w_hard >= 0.90, f"Hard BaseWrong weight too low: {w_hard}"
-    assert abs(w_mid - 0.50) < 1e-6
-    assert abs(w_eq) < 1e-6
-    assert abs(w_2tau - (-0.5 / math.sqrt(2.0))) < 1e-5
-    assert -0.5 - 1e-6 < w_huge < -0.499
-    print(
-        f"[PASS] Test 4: Unique equilibrium at Delta*=tau "
-        f"(w(0)={w_tie:.2f}, w(-0.2)={w_hard:.3f}, w(tau)={w_eq:.1f}, w(2tau)={w_2tau:+.3f}, w(+100)={w_huge:+.4f})"
-    )
-
-
-def test_5_redescending_outlier_rejection() -> None:
-    """Cauchy tail suppresses label-flip outliers (>=9x at Delta=-2.0, >=19x at Delta=-3.0)."""
-    tau = 0.70
-
-    def w_at(delta: float) -> float:
-        lw = torch.tensor([-0.30], requires_grad=True)
-        ll = torch.tensor([-(0.30 + delta)], requires_grad=True)
-        loss, _ = unified_preference_loss_from_seq_stats(
-            "rg_tpo", _seq_stats(lw, 0.44), _seq_stats(ll, 0.44), tau=tau
-        )
-        loss.backward()
-        return ll.grad.item()
-
-    r2 = 1.0 / w_at(-2.0)
-    r3 = 1.0 / w_at(-3.0)
-    assert r2 >= 9.0 and r3 >= 19.0
-    print(f"[PASS] Test 5: Redescending outlier rejection (Delta=-2.0: {r2:.1f}x, Delta=-3.0: {r3:.1f}x)")
-
-
-def test_6_three_regime_zone3_only_firewall() -> None:
-    """Zone 1 Base & Zone 2 Peak (hw=1.0) have ZERO SFT back-pull (wall==0); Zone 3 LD (hw=5.32) fires strongly!"""
-    tau = 0.70
-    # Zone 1 Base (hw=0.30, Hw=0.44 => xi=-0.11 << 1.40): wall OFF, w_+/w_- == 1.000
-    _, m0 = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(torch.tensor([-0.30]), 0.44), _seq_stats(torch.tensor([-0.31]), 0.44), tau=tau
-    )
-    # Zone 2 Golden Peak (TFPO_ep1 RM 18.99: hw=1.00, Hw=0.55 => xi=0.50 << 1.40): ZERO SFT back-pull!
-    _, m2 = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(torch.tensor([-1.00]), 0.55), _seq_stats(torch.tensor([-1.55]), 0.55), tau=tau
-    )
-    # Zone 3 Collapse (SimPO_s1600: hw=5.32, hl=8.16, D=+2.84): w_aep > 0.98 overwhelms restoring spring -> net w_+ > 0.48!
-    lw3 = torch.tensor([-5.32], requires_grad=True)
-    ll3 = torch.tensor([-8.16], requires_grad=True)
-    loss3, m3 = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(lw3, 0.20), _seq_stats(ll3, 0.20), tau=tau
-    )
-    loss3.backward()
-
-    assert m0["rgtpo/aep_wall_frac"] == 0.0 and abs(m0["rgtpo/win_loser_ratio"] - 1.0) < 1e-6
-    assert m2["rgtpo/aep_wall_frac"] == 0.0 and m2["rgtpo/aep_w_mean"] == 0.0
-    assert m3["rgtpo/aep_wall_frac"] == 1.0 and m3["rgtpo/aep_w_mean"] > 0.98
-    assert -lw3.grad.item() > 0.48, f"Zone-3 anti-LD net winner pull must be strongly positive: {-lw3.grad.item()}"
-    print(
-        f"[PASS] Test 6: Three-regime Zone-3-only firewall (Base wall=0, Zone2_peak wall=0, "
-        f"Zone3_LD w_aep={m3['rgtpo/aep_w_mean']:.3f}, net w_+={-lw3.grad.item():+.3f})"
-    )
-
-
-def test_7_aep_prompt_difficulty_self_calibration() -> None:
-    """Easy prompt (H=0.10) engages Zone-3 wall earlier than hard prompt (H=0.80); H=10 inflation still triggers wall!"""
-    tau = 0.70
-    # aep_thresh = 2.0 * 0.70 = 1.40.
-    # At hw = 1.80:
-    #   Easy prompt (H=0.10, tanh=0.100 => xi=1.700 > 1.40): wall ON!
-    #   Hard prompt (H=0.80, tanh=0.664 => xi=1.136 < 1.40): wall OFF!
-    _, m_easy = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(torch.tensor([-1.80]), 0.10), _seq_stats(torch.tensor([-2.10]), 0.10), tau=tau
-    )
-    _, m_hard = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(torch.tensor([-1.80]), 0.80), _seq_stats(torch.tensor([-2.10]), 0.80), tau=tau
-    )
-    assert m_easy["rgtpo/aep_wall_frac"] == 1.0 and m_easy["rgtpo/aep_w_mean"] > 0.35
-    assert m_hard["rgtpo/aep_wall_frac"] == 0.0 and m_hard["rgtpo/aep_w_mean"] == 0.0
-    # Entropy inflation guard: even at H = 10.0, tanh(10) = 1.0 => hw = 3.20 => xi = 2.20 > 1.40 triggers wall!
-    _, m_inf = unified_preference_loss_from_seq_stats(
-        "rg_tpo", _seq_stats(torch.tensor([-3.20]), 10.0), _seq_stats(torch.tensor([-3.50]), 10.0), tau=tau
-    )
-    assert m_inf["rgtpo/aep_wall_frac"] == 1.0 and m_inf["rgtpo/aep_w_mean"] > 0.70
-    print(
-        f"[PASS] Test 7: AEP self-calibration (easy w_aep={m_easy['rgtpo/aep_w_mean']:.2f}, "
-        f"hard w_aep={m_hard['rgtpo/aep_w_mean']:.2f}, H=10 inflation guard w_aep={m_inf['rgtpo/aep_w_mean']:.2f})"
-    )
-
-
-def test_8_global_winner_surplus_nonnegative() -> None:
-    """w_+ - w_- == w_aep >= 0 EVERYWHERE (anti-LD bias NEVER inverts against winner!)."""
-    tau = 0.70
-    for lw_v, ll_v in [
-        (-0.30, -0.31), (-0.60, -0.25), (-2.50, -0.30),
-        (-1.20, -1.50), (-1.40, -2.50), (-3.00, -4.50), (-0.50, -5.00),
-    ]:
-        lw = torch.tensor([lw_v], requires_grad=True)
-        ll = torch.tensor([ll_v], requires_grad=True)
-        loss, _ = unified_preference_loss_from_seq_stats(
-            "rg_tpo", _seq_stats(lw, 0.44), _seq_stats(ll, 0.44), tau=tau
-        )
-        loss.backward()
-        wp = -lw.grad.item()
-        wm = ll.grad.item()
-        assert wp >= wm - 1e-7, f"Winner surplus inverted at ({lw_v}, {ll_v}): wp={wp}, wm={wm}"
-    print("[PASS] Test 8: Global non-negative anti-LD surplus w_+ - w_- = w_aep >= 0 everywhere")
-
-
-def test_9_eos_syntax_zero_repulsion() -> None:
-    """Deterministic EOS/syntax token at p=0.99 gets strictly positive O(1-p) grad & >50x protection even with wall==1."""
-    V = 128
-    zw = torch.full((1, 4, V), math.log(0.50 / (V - 1)), dtype=torch.float32)
-    zw[:, :, 0] = math.log(0.50)
-    zw[:, 0, 1:] = math.log(0.01 / (V - 1))
-    zw[:, 0, 0] = math.log(0.99)
-    # High surprisal on tokens 1..3 (p=0.02 => avg h_w=2.94 => xi > 1.94 > 2*tau=1.40 => wall ON),
-    # and loser slightly worse (p=0.015 => 0 < Delta < tau => w_pref > 0 too!)
-    zw[:, 1:, 0] = math.log(0.02)
-    zw[:, 1:, 1:] = math.log(0.98 / (V - 1))
-    zl = zw.clone()
-    zl[:, 1:, 0] = math.log(0.015)
-    zl[:, 1:, 1:] = math.log(0.985 / (V - 1))
+    # Extreme underflow (p_t -> 0) and saturation (p_t -> 1)
+    zw = torch.zeros(2, 4, V, dtype=torch.float32)
+    zl = torch.zeros(2, 4, V, dtype=torch.float32)
+    zw[0, :, 0] = +50.0   # p_w == 1.0 -> s_alpha == 1.0
+    zl[0, :, 0] = -50.0   # p_l == 0.0 -> s_alpha == 0.0 -> Delta_alpha == +1.0
+    zw[1, :, 0] = -50.0   # p_w == 0.0 -> s_alpha == 0.0
+    zl[1, :, 0] = +50.0   # p_l == 1.0 -> s_alpha == 1.0 -> Delta_alpha == -1.0
 
     zw = zw.requires_grad_(True)
     zl = zl.requires_grad_(True)
-    y = torch.zeros(1, 4, dtype=torch.long)
-    loss, m = rg_tpo_loss_and_stats(zw, y, zl, y, tau=0.70)
+    sw = compute_full_logit_seq_stats(zw, y, need_purity_grad=False, shift_labels=False, mulaw_alpha=alpha)
+    sl = compute_full_logit_seq_stats(zl, y, need_purity_grad=False, shift_labels=False, mulaw_alpha=alpha)
+
+    assert abs(sw.avg_mulaw[0].item() - 1.0) < 1e-6
+    assert abs(sw.avg_mulaw[1].item() - 0.0) < 1e-6
+    assert abs(sl.avg_mulaw[0].item() - 0.0) < 1e-6
+    assert abs(sl.avg_mulaw[1].item() - 1.0) < 1e-6
+
+    loss, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw, sl, tau=alpha)
     loss.backward()
 
-    assert m["rgtpo/aep_wall_frac"] == 1.0, f"Expected AEP wall active in Test 9, got {m['rgtpo/aep_wall_frac']}"
+    assert torch.isfinite(loss)
+    assert torch.isfinite(zw.grad).all() and torch.isfinite(zl.grad).all()
+    assert zw.grad.abs().max().item() < 1e-6 and zl.grad.abs().max().item() < 1e-6
+    print("[PASS] Test 2: Exact mu-law boundaries s(0)=0, s(1)=1 & zero NaN at extreme logits=+/-50")
 
-    eos_push_w = -zw.grad[0, 0, 0].item()
-    sem_push_w = -zw.grad[0, 1, 0].item()
-    eos_push_l = zl.grad[0, 0, 0].item()
-    sem_push_l = zl.grad[0, 1, 0].item()
-    assert eos_push_w > 0.0, f"EOS repelled downward! eos_push_w={eos_push_w}"
-    assert sem_push_w / eos_push_w > 50.0
-    assert sem_push_l / eos_push_l > 50.0
+
+def test_3_global_uniform_lipschitz_bound() -> None:
+    """Per-token L1 logit grad <= 2*(sqrt(1+alpha)-sqrt(alpha))^2 / log(1+1/alpha) everywhere on simplex."""
+    alpha = 0.05
+    V = 10
+    y = torch.zeros(1, 1, dtype=torch.long)
+    c_alpha = 1.0 / math.log1p(1.0 / alpha)
+    lip_bound = 2.0 * c_alpha * ((math.sqrt(1.0 + alpha) - math.sqrt(alpha)) ** 2)
+
+    max_obs = 0.0
+    for z_w_val in [-50.0, -12.0, -4.0, -1.0, 0.0, 1.0, 4.0, 12.0, 50.0]:
+        for z_l_val in [-50.0, -12.0, -4.0, -1.0, 0.0, 1.0, 4.0, 12.0, 50.0]:
+            zw = torch.zeros(1, 1, V, dtype=torch.float32)
+            zl = torch.zeros(1, 1, V, dtype=torch.float32)
+            zw[0, 0, 0] = z_w_val
+            zl[0, 0, 0] = z_l_val
+            zw.requires_grad_(True)
+            zl.requires_grad_(True)
+            loss, _ = rg_tpo_loss_and_stats(zw, y, zl, y, tau=alpha, shift_labels=False)
+            loss.backward()
+            assert torch.isfinite(loss)
+            assert torch.isfinite(zw.grad).all() and torch.isfinite(zl.grad).all()
+            g_l1 = max(zw.grad.abs().sum().item(), zl.grad.abs().sum().item())
+            max_obs = max(max_obs, g_l1)
+            assert g_l1 <= lip_bound + 1e-6, f"Lipschitz bound exceeded: {g_l1} > {lip_bound}"
+    print(f"[PASS] Test 3: Global uniform L1 Lipschitz bound verified (max_obs={max_obs:.4f} <= bound={lip_bound:.4f})")
+
+
+def test_4_dead_loser_singularity_elimination_and_fork_peak() -> None:
+    """Per-token gradient peaks analytically at p*=sqrt(a(1+a))-a=0.1791 & suppresses dead losers >=32x / >=300x."""
+    alpha = 0.05
+    V = 64
+    p_star = math.sqrt(alpha * (1.0 + alpha)) - alpha
+    assert abs(p_star - 0.17912878) < 1e-6
+
+    def tok_grad_l1(p_val: float) -> float:
+        # Pair with identical winner & loser logits so w_seq(Delta=0) == 1.000
+        z = torch.full((1, 1, V), math.log((1.0 - p_val) / (V - 1)), dtype=torch.float32)
+        z[0, 0, 0] = math.log(p_val)
+        zw = z.clone().requires_grad_(True)
+        zl = z.clone().requires_grad_(True)
+        y = torch.zeros(1, 1, dtype=torch.long)
+        loss, _ = rg_tpo_loss_and_stats(zw, y, zl, y, tau=alpha, shift_labels=False)
+        loss.backward()
+        return zl.grad.abs().sum().item()
+
+    g_peak = tok_grad_l1(p_star)
+    g_left = tok_grad_l1(0.10)
+    g_right = tok_grad_l1(0.30)
+    g_dead_1e3 = tok_grad_l1(1e-3)
+    g_dead_1e4 = tok_grad_l1(1e-4)
+
+    assert g_peak > g_left and g_peak > g_right, f"p*={p_star:.4f} must be strict maximum"
+    ratio_1e3 = g_peak / g_dead_1e3
+    ratio_1e4 = g_peak / g_dead_1e4
+    assert ratio_1e3 >= 32.0, f"Dead loser brake at p=1e-3 too weak: {ratio_1e3:.2f}x"
+    assert ratio_1e4 >= 300.0, f"Dead loser brake at p=1e-4 too weak: {ratio_1e4:.2f}x"
     print(
-        f"[PASS] Test 9: EOS/Syntax p=0.99 zero repulsion even with wall={m['rgtpo/aep_wall_frac']:.0f} "
-        f"(sem/EOS ratio w={sem_push_w/eos_push_w:.1f}x, l={sem_push_l/eos_push_l:.1f}x)"
+        f"[PASS] Test 4: Dead-loser singularity eliminated (peak at p*={p_star:.4f}, "
+        f"p=1e-3 brake={ratio_1e3:.1f}x, p=1e-4 brake={ratio_1e4:.1f}x)"
     )
 
 
-def test_10_chunked_lm_head_equivalence() -> None:
-    torch.manual_seed(123)
-    B, L, H, V = 4, 16, 32, 100
-    hidden = torch.randn(B, L, H, requires_grad=True)
-    lm_head = nn.Linear(H, V, bias=False)
-    labels = torch.randint(0, V, (B, L))
-    labels[:, :3] = -100
+def test_5_eos_syntax_zero_repulsion() -> None:
+    """Deterministic EOS/syntax token at p=0.99 gets strictly positive O(1-p) grad & >=60x protection vs fork p*."""
+    alpha = 0.05
+    V = 128
+    p_star = math.sqrt(alpha * (1.0 + alpha)) - alpha
 
-    h1 = hidden.clone().detach().requires_grad_(True)
-    w1 = lm_head.weight.clone().detach().requires_grad_(True)
-    logits_full = h1 @ w1.t()
-    sw1 = compute_full_logit_seq_stats(logits_full[:2], labels[:2], need_purity_grad=False, shift_labels=True)
-    sl1 = compute_full_logit_seq_stats(logits_full[2:], labels[2:], need_purity_grad=False, shift_labels=True)
-    loss1, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw1, sl1, tau=0.70)
-    loss1.backward()
+    zw = torch.zeros(1, 2, V, dtype=torch.float32)
+    zw[0, 0, 1:] = math.log(0.01 / (V - 1))
+    zw[0, 0, 0] = math.log(0.99)          # EOS / syntax token
+    zw[0, 1, 1:] = math.log((1.0 - p_star) / (V - 1))
+    zw[0, 1, 0] = math.log(p_star)        # Semantic fork token
+    zl = zw.clone()
+    zl[0, 1, 1:] = math.log(0.90 / (V - 1))
+    zl[0, 1, 0] = math.log(0.10)
 
-    h2 = hidden.clone().detach().requires_grad_(True)
-    head2 = nn.Linear(H, V, bias=False)
-    with torch.no_grad():
-        head2.weight.copy_(lm_head.weight)
-    all_s = compute_chunked_seq_stats(h2, head2, labels, need_purity_grad=False, shift_labels=True, chunk_size=5)
-    sw2 = SequenceStats(*(getattr(all_s, f.name)[:2] for f in dc_fields(SequenceStats)))
-    sl2 = SequenceStats(*(getattr(all_s, f.name)[2:] for f in dc_fields(SequenceStats)))
-    loss2, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw2, sl2, tau=0.70)
-    loss2.backward()
+    zw.requires_grad_(True)
+    zl.requires_grad_(True)
+    y = torch.zeros(1, 2, dtype=torch.long)
+    loss, _ = rg_tpo_loss_and_stats(zw, y, zl, y, tau=alpha, shift_labels=False)
+    loss.backward()
 
-    ld = abs(loss1.item() - loss2.item())
-    hd = (h1.grad - h2.grad).abs().max().item()
-    wd = (w1.grad - head2.weight.grad).abs().max().item()
-    assert ld < 1e-6 and hd < 1e-5 and wd < 1e-5, f"Mismatch: loss={ld}, h={hd}, w={wd}"
-    print(f"[PASS] Test 10: Chunked LM-head exact equivalence (loss={ld:.2e}, h_grad={hd:.2e}, w_grad={wd:.2e})")
+    eos_push_w = -zw.grad[0, 0, 0].item()
+    fork_push_w = -zw.grad[0, 1, 0].item()
+    eos_push_l = zl.grad[0, 0, 0].item()
+    fork_push_l = zl.grad[0, 1, 0].item()
+
+    assert eos_push_w > 0.0, f"EOS repelled downward! eos_push_w={eos_push_w}"
+    assert eos_push_l > 0.0, f"Loser EOS inverted! eos_push_l={eos_push_l}"
+    assert fork_push_w / eos_push_w >= 60.0, f"Winner EOS protection too weak: {fork_push_w/eos_push_w:.1f}x"
+    assert fork_push_l / eos_push_l >= 55.0, f"Loser EOS protection too weak: {fork_push_l/eos_push_l:.1f}x"
+    print(
+        f"[PASS] Test 5: EOS/Syntax p=0.99 zero repulsion "
+        f"(fork/EOS protection w={fork_push_w/eos_push_w:.1f}x, l={fork_push_l/eos_push_l:.1f}x)"
+    )
 
 
-def test_11_ablations_tfpo_aeppo_hdbpo_dbpo() -> None:
+def test_6_intrinsic_winner_dominance_without_additive_sft() -> None:
+    """Zero Base-locking at p_w==p_l (ratio=1.000x); automatic >=4.4x anti-LD winner dominance with loss/aep==0."""
+    alpha = 0.05
+    V = 64
+    y = torch.zeros(1, 1, dtype=torch.long)
+
+    def make_logit(p_val: float) -> torch.Tensor:
+        z = torch.full((1, 1, V), math.log((1.0 - p_val) / (V - 1)), dtype=torch.float32)
+        z[0, 0, 0] = math.log(p_val)
+        return z
+
+    # Regime A: Step-0 Base (p_w == p_l == 0.40) -> exact 1.000x symmetry
+    zw0 = make_logit(0.40).requires_grad_(True)
+    zl0 = make_logit(0.40).requires_grad_(True)
+    loss0, m0 = rg_tpo_loss_and_stats(zw0, y, zl0, y, tau=alpha, shift_labels=False)
+    loss0.backward()
+    ratio0 = zw0.grad.abs().sum().item() / zl0.grad.abs().sum().item()
+    assert abs(ratio0 - 1.0) < 1e-6 and m0["loss/aep"] == 0.0
+
+    # Regime B: Likelihood Displacement (p_w = 0.15, p_l = 0.01) -> winner gets >=3.8x total L1 pull,
+    # and exact gate ratio g(p_w)/g(p_l) == (0.15/0.20)/(0.01/0.06) == 4.50x!
+    zw_ld = make_logit(0.15).requires_grad_(True)
+    zl_ld = make_logit(0.01).requires_grad_(True)
+    loss_ld, m_ld = rg_tpo_loss_and_stats(zw_ld, y, zl_ld, y, tau=alpha, shift_labels=False)
+    loss_ld.backward()
+    grad_ratio_ld = zw_ld.grad.abs().sum().item() / zl_ld.grad.abs().sum().item()
+    gate_ratio_ld = m_ld["rgtpo/win_loser_ratio"]
+    assert m_ld["loss/aep"] == 0.0
+    assert abs(gate_ratio_ld - 4.50) < 1e-4, f"Expected exact 4.50x gate ratio, got {gate_ratio_ld}"
+    assert grad_ratio_ld > 3.8, f"Expected >3.8x actual L1 grad winner dominance under LD, got {grad_ratio_ld}"
+    print(
+        f"[PASS] Test 6: Intrinsic anti-LD winner dominance (Base={ratio0:.3f}x, "
+        f"LD gate={gate_ratio_ld:.2f}x, LD grad_L1={grad_ratio_ld:.2f}x, loss/aep=0.0)"
+    )
+
+
+def test_7_strictly_monotone_redescending_outer_weight() -> None:
+    """w_seq(Delta)=(1+Delta^2/alpha)^(-3/2) > 0 everywhere (NEVER pushes y_l up!), peaks at 0, redescends symmetrically."""
+    alpha = 0.05
+
+    def eval_w(delta: float) -> tuple[float, float]:
+        mu_w = torch.tensor([0.5 + 0.5 * delta], requires_grad=True)
+        mu_l = torch.tensor([0.5 - 0.5 * delta], requires_grad=True)
+        loss, _ = unified_preference_loss_from_seq_stats(
+            "mupo", _seq_stats_mulaw(mu_w), _seq_stats_mulaw(mu_l), tau=alpha
+        )
+        loss.backward()
+        return -mu_w.grad.item(), mu_l.grad.item()
+
+    wp0, wm0 = eval_w(0.0)
+    assert abs(wp0 - 1.0) < 1e-6 and abs(wm0 - 1.0) < 1e-6
+
+    for d in [-1.0, -0.70, -0.30, -0.10, 0.10, 0.30, 0.70, 1.0]:
+        wp, wm = eval_w(d)
+        expected = (1.0 + (d * d) / alpha) ** (-1.5)
+        assert wp > 0.0 and wm > 0.0, f"Sign reversal at Delta={d}: wp={wp}, wm={wm}"
+        assert abs(wp - expected) < 1e-6 and abs(wm - expected) < 1e-6
+
+    w_070, _ = eval_w(0.70)
+    w_m070, _ = eval_w(-0.70)
+    w_100, _ = eval_w(1.0)
+    assert abs(w_070 - w_m070) < 1e-7
+    assert (1.0 / w_070) >= 35.0 and (1.0 / w_100) >= 90.0
+    print(
+        f"[PASS] Test 7: Strictly monotone & symmetric redescending w_seq "
+        f"(w(0)=1.0, +/-0.70={1.0/w_070:.1f}x, +/-1.0={1.0/w_100:.1f}x, always >0)"
+    )
+
+
+def test_8_chunked_lm_head_equivalence() -> None:
+    """Chunked LM-head path matches full-logit autograd (<1e-5) for mu-PO at alpha=0.05 and alpha=0.10."""
+    for alpha in (0.05, 0.10):
+        torch.manual_seed(123)
+        B, L, H, V = 4, 16, 32, 100
+        hidden = torch.randn(B, L, H, requires_grad=True)
+        lm_head = nn.Linear(H, V, bias=False)
+        labels = torch.randint(0, V, (B, L))
+        labels[:, :3] = -100
+
+        h1 = hidden.clone().detach().requires_grad_(True)
+        w1 = lm_head.weight.clone().detach().requires_grad_(True)
+        logits_full = h1 @ w1.t()
+        sw1 = compute_full_logit_seq_stats(
+            logits_full[:2], labels[:2], need_purity_grad=False, shift_labels=True, mulaw_alpha=alpha
+        )
+        sl1 = compute_full_logit_seq_stats(
+            logits_full[2:], labels[2:], need_purity_grad=False, shift_labels=True, mulaw_alpha=alpha
+        )
+        loss1, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw1, sl1, tau=alpha)
+        loss1.backward()
+
+        h2 = hidden.clone().detach().requires_grad_(True)
+        head2 = nn.Linear(H, V, bias=False)
+        with torch.no_grad():
+            head2.weight.copy_(lm_head.weight)
+        all_s = compute_chunked_seq_stats(
+            h2, head2, labels, need_purity_grad=False, shift_labels=True, chunk_size=5, mulaw_alpha=alpha
+        )
+        sw2 = SequenceStats(*(getattr(all_s, f.name)[:2] for f in dc_fields(SequenceStats)))
+        sl2 = SequenceStats(*(getattr(all_s, f.name)[2:] for f in dc_fields(SequenceStats)))
+        loss2, _ = unified_preference_loss_from_seq_stats("rg_tpo", sw2, sl2, tau=alpha)
+        loss2.backward()
+
+        ld = abs(loss1.item() - loss2.item())
+        hd = (h1.grad - h2.grad).abs().max().item()
+        wd = (w1.grad - head2.weight.grad).abs().max().item()
+        assert ld < 1e-6 and hd < 1e-5 and wd < 1e-5, f"Mismatch (alpha={alpha}): loss={ld}, h={hd}, w={wd}"
+    print(f"[PASS] Test 8: Chunked LM-head exact equivalence for alpha=0.05 & 0.10 (loss={ld:.2e}, h={hd:.2e}, w={wd:.2e})")
+
+
+def test_9_train_preference_wrapper_smoke() -> None:
+    """PreferenceModelWrapper + forward_pair_stats propagates mulaw_alpha and matches full-logit backward."""
+    torch.manual_seed(42)
+    B, L, H, V = 2, 10, 16, 40
+
+    class TinyBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(V, H)
+            self.proj = nn.Linear(H, H)
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False, return_dict=True):
+            return SimpleNamespace(last_hidden_state=torch.tanh(self.proj(self.emb(input_ids))))
+
+    class TinyCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = TinyBackbone()
+            self.lm_head = nn.Linear(H, V, bias=False)
+
+    lm = TinyCausalLM()
+    wrapper = PreferenceModelWrapper(lm)
+    input_ids = torch.randint(0, V, (2 * B, L))
+    attention_mask = torch.ones_like(input_ids)
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+
+    sw, sl = forward_pair_stats(
+        wrapper, input_ids, attention_mask, labels,
+        need_purity_grad=False, chunk_size=4, use_checkpoint=False, mulaw_alpha=0.05,
+    )
+    assert sw.avg_mulaw is not None and sl.avg_mulaw is not None
+    loss, m = unified_preference_loss_from_seq_stats("rg_tpo", sw, sl, tau=0.05)
+    loss.backward()
+    for name, p in wrapper.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+    assert "rgtpo/delta_mulaw" in m and "rgtpo/mulaw_w" in m
+    print(f"[PASS] Test 9: PreferenceModelWrapper + forward_pair_stats smoke test (loss={loss.item():.4f})")
+
+
+def test_10_ablations_eppo_tfpo_aeppo_hdbpo_dbpo() -> None:
+    """All prior ablations (EP-PO v7, TF-PO v6, AEP-PO v5, H-DBPO v4, DB-PO v3) remain exact and finite."""
     torch.manual_seed(99)
     zw = torch.randn(2, 8, 32)
     zl = torch.randn(2, 8, 32)
     y = torch.randint(0, 32, (2, 8))
     sw = compute_full_logit_seq_stats(zw, y, need_purity_grad=False)
     sl = compute_full_logit_seq_stats(zl, y, need_purity_grad=False)
-    l_tf, _ = unified_preference_loss_from_seq_stats("tfpo", sw, sl, tau=0.55)
-    l_aep, _ = unified_preference_loss_from_seq_stats("aeppo", sw, sl, tau=0.75)
-    l_hd, _ = unified_preference_loss_from_seq_stats("hdbpo", sw, sl, tau=0.40)
-    l_db, _ = unified_preference_loss_from_seq_stats("dbpo", sw, sl, tau=0.50)
-    assert torch.isfinite(l_tf) and torch.isfinite(l_aep) and torch.isfinite(l_hd) and torch.isfinite(l_db)
-    print("[PASS] Test 11: TF-PO (v6), AEP-PO (v5), H-DBPO (v4), and DB-PO (v3) ablations remain exact and finite")
+    for name, tau in [("eppo", 0.70), ("tfpo", 0.55), ("aeppo", 0.75), ("hdbpo", 0.40), ("dbpo", 0.50)]:
+        l_ab, _ = unified_preference_loss_from_seq_stats(name, sw, sl, tau=tau)
+        assert torch.isfinite(l_ab), f"Ablation {name} produced non-finite loss"
+    print("[PASS] Test 10: EP-PO (v7), TF-PO (v6), AEP-PO (v5), H-DBPO (v4), DB-PO (v3) ablations finite")
 
 
-def test_12_baseline_exactness() -> None:
+def test_11_baseline_exactness() -> None:
+    """Baseline exactness: AlphaPO(alpha=0) == SimPO bit-for-bit, DPO finite."""
     torch.manual_seed(99)
     zw = torch.randn(2, 8, 32)
     zl = torch.randn(2, 8, 32)
@@ -419,20 +457,19 @@ def test_12_baseline_exactness() -> None:
     ref_l = torch.randn(2)
     l_dpo, _ = dpo_loss_and_stats(zw, y, zl, y, ref_w, ref_l, beta=0.01)
     assert torch.isfinite(l_dpo)
-    print("[PASS] Test 12: Baseline exactness (AlphaPO(0) == SimPO bit-for-bit, DPO finite)")
+    print("[PASS] Test 11: Baseline exactness (AlphaPO(0) == SimPO bit-for-bit, DPO finite)")
 
 
 if __name__ == "__main__":
     test_1_exact_analytical_logit_gradients()
-    test_2_c11_continuity_at_both_junctions()
+    test_2_mulaw_boundaries_and_extreme_logits()
     test_3_global_uniform_lipschitz_bound()
-    test_4_unique_restoring_equilibrium_well()
-    test_5_redescending_outlier_rejection()
-    test_6_three_regime_zone3_only_firewall()
-    test_7_aep_prompt_difficulty_self_calibration()
-    test_8_global_winner_surplus_nonnegative()
-    test_9_eos_syntax_zero_repulsion()
-    test_10_chunked_lm_head_equivalence()
-    test_11_ablations_tfpo_aeppo_hdbpo_dbpo()
-    test_12_baseline_exactness()
-    print("\nALL 12/12 EP-PO (v7) MATHEMATICAL INVARIANT TESTS PASSED!")
+    test_4_dead_loser_singularity_elimination_and_fork_peak()
+    test_5_eos_syntax_zero_repulsion()
+    test_6_intrinsic_winner_dominance_without_additive_sft()
+    test_7_strictly_monotone_redescending_outer_weight()
+    test_8_chunked_lm_head_equivalence()
+    test_9_train_preference_wrapper_smoke()
+    test_10_ablations_eppo_tfpo_aeppo_hdbpo_dbpo()
+    test_11_baseline_exactness()
+    print("\nALL 11/11 mu-PO (v8) MATHEMATICAL INVARIANT TESTS PASSED!")

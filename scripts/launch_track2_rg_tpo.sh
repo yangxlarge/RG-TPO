@@ -19,7 +19,7 @@ MODEL_PATH="${MODEL_PATH:-${REPO_DIR}/models/llama3_8b_sft}"
 TRAIN_JSONL="${TRAIN_JSONL:-${REPO_DIR}/data/processed/track2_llama3_base_ultrafeedback/train.jsonl}"
 VAL_JSONL="${VAL_JSONL:-${REPO_DIR}/data/processed/track2_llama3_base_ultrafeedback/val_500.jsonl}"
 
-TAU="${TAU:-0.70}"
+TAU="${TAU:-0.05}"
 LR="${LR:-6e-7}"
 RUN_FOREVER="${RUN_FOREVER:-1}"
 EPOCHS="${EPOCHS:-1.0}"

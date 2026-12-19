@@ -16,6 +16,7 @@ SINGLE gradient tensor for `lm_head.weight`:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional
 
 import torch
@@ -33,6 +34,7 @@ class SequenceStats:
     avg_purity: torch.Tensor       # (B,) mean Tsallis-2 purity:      (1/T) sum_t ||p_t||_2^2
     avg_shannon_ent: torch.Tensor  # (B,) detached mean Shannon ent:  (1/T) sum_t H(p_t)
     num_tokens: torch.Tensor       # (B,) valid response token count
+    avg_mulaw: Optional[torch.Tensor] = None  # (B,) mean mu-law score: (1/T) sum_t log1p(p_t/a)/log1p(1/a)
 
 
 def _token_stats_from_logits(
@@ -175,6 +177,7 @@ def compute_full_logit_seq_stats(
     need_purity_grad: bool = True,
     shift_labels: bool = True,
     ignore_index: int = -100,
+    mulaw_alpha: float = 0.05,
 ) -> SequenceStats:
     """Exact reference implementation operating on full (B, L, V) logits."""
     if shift_labels:
@@ -192,6 +195,8 @@ def compute_full_logit_seq_stats(
     )
 
     m = mask.reshape(-1).float()
+    alpha = max(float(mulaw_alpha), 1e-6)
+    tok_mulaw = (torch.log1p(tok_p / alpha) / math.log1p(1.0 / alpha) * m).view(bsz, seq_len)
     tok_p = (tok_p * m).view(bsz, seq_len)
     tok_logp = (tok_logp * m).view(bsz, seq_len)
     tok_purity = (tok_purity * m).view(bsz, seq_len)
@@ -207,6 +212,7 @@ def compute_full_logit_seq_stats(
         avg_purity=tok_purity.sum(dim=-1) / denom,
         avg_shannon_ent=tok_shannon.sum(dim=-1) / denom,
         num_tokens=num_tokens,
+        avg_mulaw=tok_mulaw.sum(dim=-1) / denom,
     )
 
 
@@ -220,6 +226,7 @@ def compute_chunked_seq_stats(
     chunk_size: int = 512,
     use_checkpoint: bool = True,
     ignore_index: int = -100,
+    mulaw_alpha: float = 0.05,
 ) -> SequenceStats:
     """Memory-efficient exact chunked LM-head projection + statistics.
 
@@ -251,6 +258,7 @@ def compute_chunked_seq_stats(
             avg_purity=zeros,
             avg_shannon_ent=zeros,
             num_tokens=num_tokens,
+            avg_mulaw=zeros,
         )
 
     all_p, all_logp, all_purity, all_shannon = _ChunkedLMHeadStatsFn.apply(
@@ -262,10 +270,14 @@ def compute_chunked_seq_stats(
         chunk_size,
     )
 
+    alpha = max(float(mulaw_alpha), 1e-6)
+    all_mulaw = torch.log1p(all_p / alpha) / math.log1p(1.0 / alpha)
+
     sum_p = torch.zeros(bsz, device=device, dtype=torch.float32).index_add(0, batch_idx, all_p)
     sum_logp = torch.zeros(bsz, device=device, dtype=torch.float32).index_add(0, batch_idx, all_logp)
     sum_purity = torch.zeros(bsz, device=device, dtype=torch.float32).index_add(0, batch_idx, all_purity)
     sum_shannon = torch.zeros(bsz, device=device, dtype=torch.float32).index_add(0, batch_idx, all_shannon)
+    sum_mulaw = torch.zeros(bsz, device=device, dtype=torch.float32).index_add(0, batch_idx, all_mulaw)
 
     return SequenceStats(
         pbar=sum_p / denom,
@@ -274,4 +286,5 @@ def compute_chunked_seq_stats(
         avg_purity=sum_purity / denom,
         avg_shannon_ent=sum_shannon / denom,
         num_tokens=num_tokens,
+        avg_mulaw=sum_mulaw / denom,
     )
