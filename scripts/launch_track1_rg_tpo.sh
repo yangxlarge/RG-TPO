@@ -20,7 +20,7 @@ MODEL_PATH="${MODEL_PATH:-${REPO_DIR}/models/llama3_8b_instruct}"
 TRAIN_JSONL="${TRAIN_JSONL:-${REPO_DIR}/data/processed/track1_llama3_instruct_armorm/train.jsonl}"
 VAL_JSONL="${VAL_JSONL:-${REPO_DIR}/data/processed/track1_llama3_instruct_armorm/val_500.jsonl}"
 
-TAU="${TAU:-0.55}"
+TAU="${TAU:-0.70}"
 LR="${LR:-1e-6}"
 RUN_FOREVER="${RUN_FOREVER:-1}"
 EPOCHS="${EPOCHS:-1.0}"
