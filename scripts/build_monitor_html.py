@@ -821,6 +821,11 @@ tr:hover td { background: var(--card-hover); }
       <button class="fpill" data-method="alphapo">AlphaPO</button>
       <button class="fpill" data-method="dpo">DPO</button>
     </div>
+    <div class="filter-pills" id="regimeFilters" style="margin-top:4px">
+      <button class="fpill active" data-regime="all">All LR</button>
+      <button class="fpill" data-regime="orig">原配置 Cosine</button>
+      <button class="fpill" data-regime="const">Constant LR</button>
+    </div>
     <div class="run-list" id="runList"></div>
   </aside>
 
@@ -886,14 +891,25 @@ const METHOD_LABEL = {
 
 const CHART_SECTIONS = [
   {
-    id: 'eval',
-    title: 'Real Generation Eval · 真实生成防衰退曲线 (AlpacaEval 2 × Skywork-Reward-V2)',
-    desc: '每个 ckpt 真实 vLLM 生成 + 异构开源 RM 独立打分（0 API 成本，不受平滑滑块失真）',
+    id: 'eval_orig',
+    title: 'Real Eval · 原配置公平对比 (1 Epoch + Cosine, 0 → 468)',
+    desc: '各方法官方 1 epoch + cosine 配置的 AlpacaEval 2 × Skywork-Reward-V2 真实生成评测',
     charts: [
-      { id: 'eval_wr', title: 'Skywork-RM Win Rate vs Base (%)', key: 'eval/win_rate_vs_base_pct', source: 'eval', fmt: 2, suffix: '%', refLine: 50.0, refLabel: 'Base 50%' },
-      { id: 'eval_rm', title: 'Skywork-RM Mean Score', key: 'eval/mean_rm_score', source: 'eval', fmt: 4, baselineEval: 'eval/mean_rm_score' },
-      { id: 'eval_len', title: 'Avg Response Length (Tokens)', key: 'eval/avg_tokens', source: 'eval', fmt: 1, baselineEval: 'eval/avg_tokens' },
-      { id: 'eval_rep3', title: '3-Gram Repetition Rate · 复读坍塌探针', key: 'eval/avg_rep3_rate', source: 'eval', fmt: 3, pct: true },
+      { id: 'eval_orig_wr', title: 'Win Rate vs Base (%) · 原配置 Cosine', key: 'eval/win_rate_vs_base_pct', source: 'eval', regime: 'orig', fmt: 2, suffix: '%', refLine: 50.0, refLabel: 'Base 50%' },
+      { id: 'eval_orig_rm', title: 'Mean Skywork-RM · 原配置 Cosine', key: 'eval/mean_rm_score', source: 'eval', regime: 'orig', fmt: 4, baselineEval: 'eval/mean_rm_score' },
+      { id: 'eval_orig_len', title: 'Avg Tokens · 原配置 Cosine', key: 'eval/avg_tokens', source: 'eval', regime: 'orig', fmt: 1, baselineEval: 'eval/avg_tokens' },
+      { id: 'eval_orig_rep3', title: '3-Gram Rep3 · 原配置 Cosine', key: 'eval/avg_rep3_rate', source: 'eval', regime: 'orig', fmt: 3, pct: true },
+    ],
+  },
+  {
+    id: 'eval_const',
+    title: 'Real Eval · 长程防衰退压力测试 (Constant LR, 0 → 1600)',
+    desc: '恒定学习率长程多 epoch 压力测试（观察 Likelihood Displacement 与后期坍塌）',
+    charts: [
+      { id: 'eval_const_wr', title: 'Win Rate vs Base (%) · Constant LR', key: 'eval/win_rate_vs_base_pct', source: 'eval', regime: 'const', fmt: 2, suffix: '%', refLine: 50.0, refLabel: 'Base 50%' },
+      { id: 'eval_const_rm', title: 'Mean Skywork-RM · Constant LR', key: 'eval/mean_rm_score', source: 'eval', regime: 'const', fmt: 4, baselineEval: 'eval/mean_rm_score' },
+      { id: 'eval_const_len', title: 'Avg Tokens · Constant LR', key: 'eval/avg_tokens', source: 'eval', regime: 'const', fmt: 1, baselineEval: 'eval/avg_tokens' },
+      { id: 'eval_const_rep3', title: '3-Gram Rep3 · Constant LR', key: 'eval/avg_rep3_rate', source: 'eval', regime: 'const', fmt: 3, pct: true },
     ],
   },
   {
@@ -962,6 +978,7 @@ const state = {
   showCkpt: true,
   search: '',
   methodFilter: 'all',
+  regimeFilter: 'all',
   zoomRange: null, // [xMin, xMax]
   logCharts: new Set(),
   syncHoverX: null,
@@ -1022,10 +1039,24 @@ function copyText(txt, label) {
   }
 }
 
-function visibleRuns() {
+function runRegime(r) {
+  const cfg = r.config || {};
+  const sched = String(cfg.lr_scheduler_type || '').toLowerCase();
+  if (sched === 'constant' || cfg.run_forever) return 'const';
+  if (sched === 'cosine') return 'orig';
+  const low = (r.name || '').toLowerCase();
+  if (low.includes('1ep_cos') || low.includes('_cos_')) return 'orig';
+  if (low.includes('_inf_') || low.includes('1600s') || low.includes('const')) return 'const';
+  return 'orig';
+}
+
+function visibleRuns(chartRegime = null) {
   return state.payload.runs.filter((r) => {
     if (state.hiddenRuns.has(r.name)) return false;
     if (state.methodFilter !== 'all' && r.method !== state.methodFilter) return false;
+    const reg = runRegime(r);
+    if (chartRegime && reg !== chartRegime) return false;
+    if (!chartRegime && state.regimeFilter !== 'all' && reg !== state.regimeFilter) return false;
     if (state.search) {
       const q = state.search.toLowerCase();
       const jid = (r.dlc && r.dlc.job_id) || '';
@@ -1035,9 +1066,12 @@ function visibleRuns() {
   });
 }
 
-function sidebarRuns() {
+function sidebarRuns(chartRegime = null) {
   return state.payload.runs.filter((r) => {
     if (state.methodFilter !== 'all' && r.method !== state.methodFilter) return false;
+    const reg = runRegime(r);
+    if (chartRegime && reg !== chartRegime) return false;
+    if (!chartRegime && state.regimeFilter !== 'all' && reg !== state.regimeFilter) return false;
     if (state.search) {
       const q = state.search.toLowerCase();
       const jid = (r.dlc && r.dlc.job_id) || '';
@@ -1128,7 +1162,7 @@ function renderSidebar() {
     if ((r.method === 'simpo' || r.method === 'alphapo') && cfg.gamma_beta_ratio !== undefined) hps.push(`γ/β=${cfg.gamma_beta_ratio}`);
     if (r.method === 'alphapo' && cfg.alpha !== undefined) hps.push(`α=${cfg.alpha}`);
     if (cfg.learning_rate !== undefined) hps.push(`lr=${Number(cfg.learning_rate).toExponential(1)}`);
-    if (cfg.run_forever) hps.push('∞ const');
+    hps.push(runRegime(r) === 'const' ? 'const LR' : '1ep cos');
     const jid = r.dlc && r.dlc.job_id ? `<span class="badge badge-hp mono">${r.dlc.job_id}</span>` : '';
     return `
       <div class="run-card ${isFocused ? 'focused' : ''} ${isHidden ? 'hidden-run' : ''}" data-run="${r.name}">
@@ -1325,7 +1359,7 @@ function niceTicks(minV, maxV, count = 5) {
 const chartRegistry = new Map();
 
 function drawChart(container, legendEl, chart, isModal = false) {
-  const runs = visibleRuns();
+  const runs = visibleRuns(chart.regime || null);
   const isLog = state.logCharts.has(chart.id);
   const seriesList = [];
   let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
@@ -1356,7 +1390,7 @@ function drawChart(container, legendEl, chart, isModal = false) {
   if (!seriesList.length) {
     container.innerHTML = '<div class="chart-empty">当前已隐藏所有曲线或暂无数据点（点击下方图例可重新开启）</div>';
     if (legendEl) {
-      const allLegRuns = sidebarRuns().map((r) => {
+      const allLegRuns = sidebarRuns(chart.regime || null).map((r) => {
         const pts = getSeries(r, chart);
         return pts.length ? { run: r, lastY: pts[pts.length - 1].y } : null;
       }).filter(Boolean);
@@ -1457,7 +1491,7 @@ function drawChart(container, legendEl, chart, isModal = false) {
         drawn.add(key);
         const cx = sx(cxVal);
         svg += `<line x1="${cx.toFixed(1)}" y1="${pad.t}" x2="${cx.toFixed(1)}" y2="${H - pad.b}" stroke="${s.run._color}" stroke-opacity="0.35" stroke-dasharray="3 3" stroke-width="1"/>`;
-        if (!labelXs.some((prevX) => Math.abs(prevX - cx) < 36)) {
+        if (!labelXs.some((prevX) => Math.abs(prevX - cx) < 48)) {
           labelXs.push(cx);
           const epMatch = ck.name.match(/epoch-(\d+)/);
           const shortLbl = epMatch ? `ep${epMatch[1]}` : `s${ck.step}`;
@@ -1498,7 +1532,7 @@ function drawChart(container, legendEl, chart, isModal = false) {
 
   if (legendEl) {
     // Include both visible and hidden runs that have data for this chart so hidden curves can be toggled back on!
-    const allLegRuns = sidebarRuns().map((r) => {
+    const allLegRuns = sidebarRuns(chart.regime || null).map((r) => {
       const pts = getSeries(r, chart);
       return pts.length ? { run: r, lastY: pts[pts.length - 1].y } : null;
     }).filter(Boolean);
@@ -1963,6 +1997,16 @@ function bindUI() {
       document.getElementById('methodFilters').querySelectorAll('button').forEach((x) => x.classList.remove('active'));
       b.classList.add('active');
       state.methodFilter = b.dataset.method;
+      renderSidebar();
+      renderCharts();
+    });
+  });
+
+  document.getElementById('regimeFilters').querySelectorAll('button').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.getElementById('regimeFilters').querySelectorAll('button').forEach((x) => x.classList.remove('active'));
+      b.classList.add('active');
+      state.regimeFilter = b.dataset.regime;
       renderSidebar();
       renderCharts();
     });
