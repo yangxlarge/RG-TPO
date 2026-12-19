@@ -58,9 +58,9 @@ def parse_args() -> argparse.Namespace:
         "--loss_type",
         type=str,
         default="rg_tpo",
-        choices=["rg_tpo", "aeppo", "hdbpo", "dbpo", "rg_gpo", "dpo", "simpo", "alphapo"],
+        choices=["rg_tpo", "tfpo", "aeppo", "hdbpo", "dbpo", "rg_gpo", "dpo", "simpo", "alphapo"],
     )
-    p.add_argument("--tau", type=float, default=0.75, help="AEP-PO / RG-TPO single hyperparameter.")
+    p.add_argument("--tau", type=float, default=0.55, help="TF-PO / RG-TPO single hyperparameter.")
     p.add_argument("--eps0", type=float, default=1e-6, help="RG-GPO gauge floor.")
     p.add_argument("--beta", type=float, default=2.5, help="DPO/SimPO/AlphaPO beta.")
     p.add_argument("--gamma_beta_ratio", type=float, default=0.55, help="SimPO/AlphaPO target margin ratio gamma/beta.")
@@ -537,7 +537,7 @@ def main() -> None:
                             with telemetry_path.open("a", encoding="utf-8") as f:
                                 f.write(json.dumps(rec) + "\n")
                             extra = ""
-                            if args.loss_type in ("rg_tpo", "aeppo", "hdbpo", "rg_gpo", "dbpo"):
+                            if args.loss_type in ("rg_tpo", "tfpo", "aeppo", "hdbpo", "rg_gpo", "dbpo"):
                                 extra = (
                                     f" wp={avg_m.get('rgtpo/w_p_mean', 0):.3f}"
                                     f" w/l={avg_m.get('rgtpo/win_loser_ratio', 0):.2f}"
